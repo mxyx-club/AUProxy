@@ -144,7 +144,6 @@ internal static class DisconnectPopupPatch
     {
         AUProxyPlugin.ProxyEnabled.Value = true;
         AUProxyPlugin.SaveConfig();
-        OptionsMenuPatch.RefreshVisual();
 
         if (_enableButtonObj != null)
             _enableButtonObj.SetActive(false);

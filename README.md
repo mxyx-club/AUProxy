@@ -3,7 +3,7 @@
 针对处于 **UDP 极端不友好网络环境**（运营商 UDP QoS 丢包限速、校园网/公司内网封禁 UDP）的 Among Us 玩家，通过 **BepInEx 6 (IL2CPP) 单文件插件 + Go WSS 中转服务**，将自建 **Impostor 私服** 的游戏流量安全封装进 **TCP 443 (`wss://`)**。
 
 - **普通玩家零影响**：插件默认关闭，仅代理配置的私服域名/IP，**官方服始终直连不经过代理**。
-- **低技术玩家一键使用**：只需把单个 `AUProxy.Plugin.dll` 放入 `BepInEx/plugins/`；在游戏设置菜单一键开启，或出现 `Sent 6 pings` 超时断线弹窗时一键点击开启。
+- **低技术玩家一键使用**：只需把单个 `AUProxy.Plugin.dll` 放入 `BepInEx/plugins/`；按快捷键（默认 `F9`，可在配置中改为 `F1`~`F12`）呼出独立浮窗一键开关，或出现 `Sent 6 pings` 超时断线弹窗时一键点击开启。
 - **无需驱动 / 管理员权限**：不依赖 Npcap，不启动额外 exe，绑定本机 `127.0.0.1` 随机端口通常不触发 Windows 防火墙弹窗。
 - **弱网深度优化**：
   - 拥塞或短时断流时自动丢弃积压的旧不可靠位置包（Hazel `0x00`），保留可靠事件包，恢复后不瞬移回放。
@@ -31,14 +31,16 @@ Among Us 客户端
 1. 确保游戏已安装 **BepInEx 6 (BE / IL2CPP)**（与 TownOfUs / TOHE 等任意模组包兼容，无需 Reactor）。
 2. 将单个文件 `AUProxy.Plugin.dll` 放入 `Among Us/BepInEx/plugins/`。
 3. 启动一次游戏生成配置文件 `Among Us/BepInEx/config/com.auproxy.plugin.cfg`，或直接分发预配置好的 `.cfg` 给玩家。
-4. 在游戏内打开 **设置（Options）**，点击 **「TCP中转代理: 关 / 开」** 按钮切换；或保持默认关闭，当连接私服出现 `Sent 6 pings` / 超时断线时，弹窗会出现 **「开启 TCP 中转」** 按钮引导一键开启。
+4. 在游戏内按 **`F9`**（可在配置中改为 `F1`~`F12`，或在浮窗内点击 `<` / `>` 切换）呼出独立控制浮窗，点击 **「TCP/WSS 稳定中转模式」** 一键开关并查看实时连接状态；或保持默认关闭，当连接私服出现 `Sent 6 pings` / 超时断线时，弹窗会出现 **「开启 TCP 中转」** 按钮引导一键开启。
 
 ### 客户端配置文件参考 (`com.auproxy.plugin.cfg`)
 
 ```ini
 [General]
-# 默认关闭；仅 UDP 不稳定玩家在游戏内勾选开启即可
+# 默认关闭；仅 UDP 不稳定玩家按快捷键呼出浮窗开启即可
 Enabled = false
+# 呼出/隐藏独立浮窗的快捷键（支持 F1~F12，默认 F9）
+ToggleHotkey = F9
 # 检测到私服 UDP 超时断线时弹窗引导一键开启
 PromptOnUdpTimeout = true
 # 走 WSS 中转时关闭内层 DTLS（推荐 true：WSS 已提供 TLS 加密，且可识别并丢弃拥塞的 0x00 位置包）
@@ -139,14 +141,14 @@ sudo nginx -t && sudo nginx -s reload
 
 ```powershell
 # 1. Go 中转单元测试与编译
-$env:GOMODCACHE='d:\GitHub\AUProxy\.gomodcache'
+$env:GOMODCACHE="$PWD\.gomodcache"
 $env:GOCACHE="$env:TEMP\auproxy-gocache"
 go -C server test -v ./...
 go -C server build -o bin/auproxy-relay.exe ./cmd/auproxy-relay
 
 # 2. .NET 核心库、单文件 BepInEx 插件构建
 $env:DOTNET_CLI_TELEMETRY_OPTOUT='1'
-$env:NUGET_PACKAGES='d:\GitHub\AUProxy\.nuget\packages'
+$env:NUGET_PACKAGES="$PWD\.nuget\packages"
 dotnet build AUProxy.sln --no-restore -c Release
 
 # 3. .NET 单元测试与 C# ⇄ Go 跨语言端到端集成测试（含断流无感重连、补发、0x00 丢弃与 UDP 源端口保持验证）

@@ -1,8 +1,12 @@
+using AUProxy.Core.Config;
+using AUProxy.Plugin.UI;
 using BepInEx;
 using BepInEx.Configuration;
 using BepInEx.Logging;
 using BepInEx.Unity.IL2CPP;
 using HarmonyLib;
+using UnityEngine;
+using Object = UnityEngine.Object;
 
 namespace AUProxy.Plugin;
 
@@ -16,11 +20,13 @@ public sealed class AUProxyPlugin : BasePlugin
 
     private static AUProxyPlugin? _instance;
     private Harmony? _harmony;
+    private AUProxyOverlayBehaviour? _overlay;
 
     internal static ManualLogSource LogSource { get; private set; } = null!;
 
     // [General]
     internal static ConfigEntry<bool> ProxyEnabled { get; private set; } = null!;
+    internal static ConfigEntry<string> ToggleHotkey { get; private set; } = null!;
     internal static ConfigEntry<bool> PromptOnUdpTimeout { get; private set; } = null!;
     internal static ConfigEntry<bool> DisableDtlsWhenProxied { get; private set; } = null!;
     internal static ConfigEntry<bool> DropUnreliableOnCongestion { get; private set; } = null!;
@@ -33,6 +39,9 @@ public sealed class AUProxyPlugin : BasePlugin
     internal static ConfigEntry<string> ServerRoutes { get; private set; } = null!;
     internal static ConfigEntry<string> TargetServers { get; private set; } = null!;
 
+    internal static KeyCode CurrentToggleHotkey { get; private set; } = KeyCode.F9;
+    internal static string CurrentToggleHotkeyName { get; private set; } = HotkeyConfig.DefaultHotkey;
+
     public override void Load()
     {
         _instance = this;
@@ -42,7 +51,15 @@ public sealed class AUProxyPlugin : BasePlugin
             "General",
             "Enabled",
             false,
-            "是否启用 TCP/WSS 稳定中转模式（默认关闭，也可在游戏内设置菜单一键切换）。");
+            "是否启用 TCP/WSS 稳定中转模式（默认关闭，也可按快捷键呼出浮窗一键切换）。");
+
+        ToggleHotkey = Config.Bind(
+            "General",
+            "ToggleHotkey",
+            HotkeyConfig.DefaultHotkey,
+            new ConfigDescription(
+                "呼出/隐藏 AUProxy 独立浮窗的快捷键（支持 F1~F12，默认 F9）。",
+                new AcceptableValueList<string>(HotkeyConfig.SupportedHotkeys)));
 
         PromptOnUdpTimeout = Config.Bind(
             "General",
@@ -98,6 +115,7 @@ public sealed class AUProxyPlugin : BasePlugin
             "",
             "需要走中转的自建 Impostor 私服域名或 IP（逗号分隔，可带端口）。未列出的官方服始终直连不经过代理。");
 
+        UpdateHotkeyFromConfig();
         ProxySessionManager.Initialize(new BepInExBridgeLogger(Log));
 
         void OnConfigChanged(object? sender, EventArgs e) => ProxySessionManager.RebuildConfig();
@@ -109,22 +127,50 @@ public sealed class AUProxyPlugin : BasePlugin
         DefaultNode.SettingChanged += OnConfigChanged;
         ServerRoutes.SettingChanged += OnConfigChanged;
         TargetServers.SettingChanged += OnConfigChanged;
+        ToggleHotkey.SettingChanged += (_, _) => UpdateHotkeyFromConfig();
 
         AppDomain.CurrentDomain.ProcessExit += OnProcessExit;
 
         _harmony = new Harmony(PluginGuid);
         _harmony.PatchAll();
 
-        Log.LogInfo($"AUProxy {PluginVersion} loaded (Enabled={ProxyEnabled.Value}, WssUrl={WssUrl.Value}).");
+        _overlay = AddComponent<AUProxyOverlayBehaviour>();
+
+        Log.LogInfo(
+            $"AUProxy {PluginVersion} loaded (Enabled={ProxyEnabled.Value}, Hotkey={CurrentToggleHotkeyName}, WssUrl={WssUrl.Value}).");
     }
 
     public override bool Unload()
     {
         AppDomain.CurrentDomain.ProcessExit -= OnProcessExit;
         ProxySessionManager.StopActive("plugin unload");
+
+        if (_overlay != null)
+        {
+            Object.Destroy(_overlay);
+            _overlay = null;
+        }
+
         _harmony?.UnpatchSelf();
         _harmony = null;
         return base.Unload();
+    }
+
+    private static void UpdateHotkeyFromConfig()
+    {
+        var raw = ToggleHotkey.Value;
+        if (HotkeyConfig.TryNormalizeFunctionKey(raw, out var normalized, out var num))
+        {
+            CurrentToggleHotkeyName = normalized;
+            CurrentToggleHotkey = (KeyCode)((int)KeyCode.F1 + (num - 1));
+        }
+        else
+        {
+            LogSource.LogWarning(
+                $"[AUProxy] Invalid ToggleHotkey '{raw}', falling back to {HotkeyConfig.DefaultHotkey}. Supported range: F1-F12.");
+            CurrentToggleHotkeyName = HotkeyConfig.DefaultHotkey;
+            CurrentToggleHotkey = KeyCode.F9;
+        }
     }
 
     internal static void SaveConfig()

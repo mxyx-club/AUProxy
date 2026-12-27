@@ -248,7 +248,7 @@ public sealed class LocalUdpWssBridge : IDisposable
         catch (Exception ex)
         {
             if (!ct.IsCancellationRequested)
-                _logger.Error($"[AUProxy] UDP receive loop error: {ex.Message}");
+                _logger.Error($"[AUProxy] UDP receive loop error: {FormatExceptionChain(ex)}");
         }
     }
 
@@ -285,15 +285,24 @@ public sealed class LocalUdpWssBridge : IDisposable
 
             var lastAck = (uint)Interlocked.Read(ref _s2cLastSeqLong);
             var uri = ProxyConfigModel.BuildTunnelUri(_route, SessionId, lastAck);
+            var endpoint = uri.GetLeftPart(UriPartial.Path);
             if (uri.IsLoopback)
                 ws.Options.Proxy = null;
 
             var connectedThisAttempt = false;
             try
             {
+                var connectTimeoutSec = Math.Clamp(_resumeTimeout.TotalSeconds, 3, 10);
                 using var connectTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                connectTimeoutCts.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(_resumeTimeout.TotalSeconds, 3, 10)));
-                await ws.ConnectAsync(uri, connectTimeoutCts.Token).ConfigureAwait(false);
+                connectTimeoutCts.CancelAfter(TimeSpan.FromSeconds(connectTimeoutSec));
+                try
+                {
+                    await ws.ConnectAsync(uri, connectTimeoutCts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested && connectTimeoutCts.IsCancellationRequested)
+                {
+                    throw new TimeoutException($"WSS connect timed out after {connectTimeoutSec:0}s (endpoint={endpoint})");
+                }
 
                 var welcome = await ReceiveWelcomeAsync(ws, ct).ConfigureAwait(false);
                 if (welcome == null)
@@ -332,7 +341,20 @@ public sealed class LocalUdpWssBridge : IDisposable
                 var recvTask = WsReceiveLoopAsync(ws, () => Interlocked.Exchange(ref lastActivityTicks, Environment.TickCount64), connCts.Token);
                 var watchdogTask = IdleWatchdogLoopAsync(() => Interlocked.Read(ref lastActivityTicks), connCts.Token);
 
-                await Task.WhenAny(sendTask, recvTask, watchdogTask).ConfigureAwait(false);
+                var finished = await Task.WhenAny(sendTask, recvTask, watchdogTask).ConfigureAwait(false);
+
+                if (!ct.IsCancellationRequested && Volatile.Read(ref _closingGracefully) == 0)
+                {
+                    var source = finished == sendTask ? "send loop" : finished == recvTask ? "receive loop" : "idle watchdog";
+                    if (finished.IsFaulted && finished.Exception != null)
+                    {
+                        _logger.Warn($"[AUProxy] Active WSS {source} faulted: {FormatExceptionChain(finished.Exception)}");
+                    }
+                    else if (finished == recvTask)
+                    {
+                        _logger.Warn($"[AUProxy] Active WSS closed by remote: CloseStatus={ws.CloseStatus} Description={ws.CloseStatusDescription}");
+                    }
+                }
 
                 Volatile.Write(ref _wsAttached, 0);
                 _unreliableQueue.Clear();
@@ -357,12 +379,12 @@ public sealed class LocalUdpWssBridge : IDisposable
                 if (IsPermanentHandshakeError(ex))
                 {
                     Interlocked.Exchange(ref _lastErrorPermanent, 1);
-                    _logger.Error($"[AUProxy] Permanent WSS handshake error: {ex.Message}");
+                    _logger.Error($"[AUProxy] Permanent WSS handshake error (endpoint={endpoint}, attempt={attempt + 1}): {FormatExceptionChain(ex)}");
                     SetState(BridgeState.Failed);
                     break;
                 }
 
-                _logger.Warn($"[AUProxy] WSS {(everConnected ? "reconnect" : "connect")} attempt failed: {ex.Message}");
+                _logger.Warn($"[AUProxy] WSS {(everConnected ? "reconnect" : "connect")} attempt #{attempt + 1} failed (endpoint={endpoint}): {FormatExceptionChain(ex)}");
 
                 // Before initial connection succeeds, still retry up to _resumeTimeout so transient hiccups recover.
                 disconnectedSinceUtc ??= DateTime.UtcNow;
@@ -667,15 +689,101 @@ public sealed class LocalUdpWssBridge : IDisposable
         }
     }
 
+    /// <summary>
+    /// Formats an exception and its inner chain (flattening AggregateException) with structured
+    /// WebSocket, HTTP status, and Socket error details for diagnostic logging.
+    /// </summary>
+    public static string FormatExceptionChain(Exception ex)
+    {
+        var parts = new List<string>();
+        var visited = new HashSet<Exception>();
+        CollectExceptionDetails(ex, parts, visited);
+        return string.Join(" -> ", parts);
+    }
+
+    private static void CollectExceptionDetails(Exception ex, List<string> parts, HashSet<Exception> visited)
+    {
+        if (!visited.Add(ex))
+            return;
+
+        if (ex is AggregateException agg)
+        {
+            var flat = agg.Flatten();
+            if (flat.InnerExceptions.Count == 1)
+            {
+                CollectExceptionDetails(flat.InnerExceptions[0], parts, visited);
+                return;
+            }
+            foreach (var inner in flat.InnerExceptions)
+                CollectExceptionDetails(inner, parts, visited);
+            return;
+        }
+
+        var msg = (ex.Message ?? string.Empty).Replace("\r", " ").Replace("\n", " ").Trim();
+        var details = new List<string>(2);
+
+        if (ex is WebSocketException wse)
+        {
+            details.Add($"WebSocketError={wse.WebSocketErrorCode}");
+            details.Add($"NativeError={wse.NativeErrorCode}");
+        }
+        else if (ex is HttpRequestException hre && hre.StatusCode.HasValue)
+        {
+            details.Add($"HttpStatus={(int)hre.StatusCode.Value} ({hre.StatusCode.Value})");
+        }
+        else if (ex is SocketException se)
+        {
+            details.Add($"SocketError={se.SocketErrorCode}");
+            details.Add($"NativeError={se.NativeErrorCode}");
+        }
+
+        parts.Add(details.Count > 0
+            ? $"{ex.GetType().Name}: {msg} [{string.Join(", ", details)}]"
+            : $"{ex.GetType().Name}: {msg}");
+
+        if (ex.InnerException != null)
+            CollectExceptionDetails(ex.InnerException, parts, visited);
+    }
+
     private static bool IsPermanentHandshakeError(Exception ex)
     {
-        var msg = ex.Message;
-        return msg.Contains("'401'", StringComparison.Ordinal) ||
-               msg.Contains("401", StringComparison.Ordinal) && msg.Contains("Unauthorized", StringComparison.OrdinalIgnoreCase) ||
-               msg.Contains("'403'", StringComparison.Ordinal) ||
-               msg.Contains("403", StringComparison.Ordinal) && msg.Contains("Forbidden", StringComparison.OrdinalIgnoreCase) ||
-               msg.Contains("'400'", StringComparison.Ordinal) ||
-               msg.Contains("400", StringComparison.Ordinal) && msg.Contains("Bad Request", StringComparison.OrdinalIgnoreCase);
+        var visited = new HashSet<Exception>();
+        return ContainsPermanentHandshakeError(ex, visited);
+    }
+
+    private static bool ContainsPermanentHandshakeError(Exception ex, HashSet<Exception> visited)
+    {
+        if (!visited.Add(ex))
+            return false;
+
+        if (ex is AggregateException agg)
+        {
+            foreach (var inner in agg.Flatten().InnerExceptions)
+            {
+                if (ContainsPermanentHandshakeError(inner, visited))
+                    return true;
+            }
+            return false;
+        }
+
+        if (ex is HttpRequestException hre && hre.StatusCode is
+            HttpStatusCode.BadRequest or HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+        {
+            return true;
+        }
+
+        var msg = ex.Message ?? string.Empty;
+        if (msg.Contains("'401'", StringComparison.Ordinal) ||
+            (msg.Contains("401", StringComparison.Ordinal) && msg.Contains("Unauthorized", StringComparison.OrdinalIgnoreCase)) ||
+            msg.Contains("'403'", StringComparison.Ordinal) ||
+            (msg.Contains("403", StringComparison.Ordinal) && msg.Contains("Forbidden", StringComparison.OrdinalIgnoreCase)) ||
+            msg.Contains("'400'", StringComparison.Ordinal) ||
+            (msg.Contains("400", StringComparison.Ordinal) && msg.Contains("Bad Request", StringComparison.OrdinalIgnoreCase)))
+        {
+            return true;
+        }
+
+        return ex.InnerException != null && ContainsPermanentHandshakeError(ex.InnerException, visited);
     }
 
     public void Dispose()

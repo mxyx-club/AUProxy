@@ -111,6 +111,31 @@ internal static class ProxySessionManager
         bridge.Dispose();
     }
 
+    public static BridgeStats? GetActiveStats()
+    {
+        LocalUdpWssBridge? bridge;
+        lock (SyncRoot)
+            bridge = _activeBridge;
+
+        return bridge?.GetStats();
+    }
+
+    public static string GetStatusPlainText()
+    {
+        var stats = GetActiveStats();
+        if (stats == null)
+            return "未连接 (待命)";
+
+        return stats.Value.State switch
+        {
+            BridgeState.Connected => "已连接 (WSS中转)",
+            BridgeState.Connecting => "连接中...",
+            BridgeState.Reconnecting => "无感重连中...",
+            BridgeState.Failed => "连接失败",
+            _ => "未连接 (待命)",
+        };
+    }
+
     public static string GetStatusTag()
     {
         LocalUdpWssBridge? bridge;
