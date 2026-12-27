@@ -1,0 +1,30 @@
+[Unit]
+Description=AUProxy WSS to Impostor UDP Relay Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=auproxy
+Group=auproxy
+WorkingDirectory=/opt/auproxy
+ExecStart=/opt/auproxy/auproxy-relay -config /etc/auproxy/config.json
+Restart=always
+RestartSec=3
+LimitNOFILE=65536
+
+# 安全加固（仅监听本地回环并通过 UDP 连接本地/内网 Impostor）
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadOnlyPaths=/etc/auproxy /opt/auproxy
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=auproxy-relay
+
+[Install]
+WantedBy=multi-user.target
