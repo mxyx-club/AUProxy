@@ -25,6 +25,9 @@ func main() {
 	if err != nil {
 		logger.Fatalf("failed to load config: %v", err)
 	}
+	if cfg.ResumeGraceSeconds <= 30 {
+		logger.Printf("warning: resume_grace_seconds=%d is <= default client ResumeTimeoutSeconds (30s); consider >= 45s in production", cfg.ResumeGraceSeconds)
+	}
 
 	relayServer := relay.NewServer(cfg, logger)
 	httpServer := &http.Server{
@@ -35,14 +38,18 @@ func main() {
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	shutdownDone := make(chan struct{})
 
 	go func() {
+		defer close(shutdownDone)
 		sig := <-sigCh
-		logger.Printf("received signal %s, shutting down...", sig)
+		logger.Printf("received signal %s, draining and shutting down...", sig)
 		relayServer.CloseAll()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_ = httpServer.Shutdown(ctx)
+		if err := httpServer.Shutdown(ctx); err != nil {
+			logger.Printf("http shutdown error: %v", err)
+		}
 	}()
 
 	logger.Printf("listening on %s (ws=%s health=%s default_node=%s nodes=%v)",
@@ -51,5 +58,6 @@ func main() {
 	if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		logger.Fatalf("server failed: %v", err)
 	}
+	<-shutdownDone
 	logger.Printf("shutdown complete")
 }

@@ -41,4 +41,32 @@ public sealed class BridgeDiagnosticsTests
         Assert.Contains("IOException: line1  line2", formatted);
         Assert.Contains("SocketError=ConnectionRefused", formatted);
     }
+
+    [Fact]
+    public void IsPermanentHandshakeError_HandlesHttpAndLocalizedWebSocket410()
+    {
+        Assert.True(LocalUdpWssBridge.IsPermanentHandshakeError(
+            new HttpRequestException("gone", null, HttpStatusCode.Gone)));
+        Assert.True(LocalUdpWssBridge.IsPermanentHandshakeError(
+            new HttpRequestException("bad", null, HttpStatusCode.BadRequest)));
+        Assert.True(LocalUdpWssBridge.IsPermanentHandshakeError(
+            new HttpRequestException("unauth", null, HttpStatusCode.Unauthorized)));
+        Assert.True(LocalUdpWssBridge.IsPermanentHandshakeError(
+            new HttpRequestException("forbid", null, HttpStatusCode.Forbidden)));
+
+        Assert.True(LocalUdpWssBridge.IsPermanentHandshakeError(
+            new WebSocketException(WebSocketError.NotAWebSocket, "The server returned status code '410' when status code '101' was expected.")));
+        Assert.True(LocalUdpWssBridge.IsPermanentHandshakeError(
+            new WebSocketException(WebSocketError.NotAWebSocket, "服务器返回了状态代码“410”，而应返回状态代码“101”。")));
+        Assert.True(LocalUdpWssBridge.IsPermanentHandshakeError(
+            new AggregateException(new WebSocketException(WebSocketError.NotAWebSocket, "status 410"))));
+
+        Assert.False(LocalUdpWssBridge.IsPermanentHandshakeError(
+            new HttpRequestException("too many", null, HttpStatusCode.TooManyRequests)));
+        Assert.False(LocalUdpWssBridge.IsPermanentHandshakeError(
+            new HttpRequestException("draining", null, HttpStatusCode.ServiceUnavailable)));
+        Assert.False(LocalUdpWssBridge.IsPermanentHandshakeError(new TimeoutException("timed out")));
+        Assert.False(LocalUdpWssBridge.IsPermanentHandshakeError(
+            new WebSocketException(WebSocketError.ConnectionClosedPrematurely, "status 410 mentioned unexpectedly")));
+    }
 }

@@ -86,7 +86,7 @@ go build -o auproxy-relay ./cmd/auproxy-relay
   "listen_addr": "127.0.0.1:22024",
   "ws_path": "/ws-tunnel",
   "health_path": "/healthz",
-  "relay_token": "替换为高强度随机串",
+  "relay_token": "",
   "default_node": "default",
   "nodes": {
     "default": "127.0.0.1:22023",
@@ -95,7 +95,7 @@ go build -o auproxy-relay ./cmd/auproxy-relay
   "trust_proxy_headers": true,
   "max_sessions": 200,
   "max_sessions_per_ip": 8,
-  "resume_grace_seconds": 30,
+  "resume_grace_seconds": 45,
   "idle_keepalive_seconds": 5,
   "read_timeout_seconds": 20,
   "write_timeout_seconds": 10,
@@ -125,7 +125,7 @@ sudo systemctl enable --now auproxy-relay
 sudo cp deploy/sysctl/99-auproxy-bbr.conf /etc/sysctl.d/
 sudo sysctl --system
 
-# 合并 deploy/nginx/auproxy.conf 中的 location /ws-tunnel 到现有 443 server 块
+# 合并 deploy/nginx/auproxy.conf 时，注意在 http {} 保留 limit_conn_zone，并把 location /ws-tunnel 加入 443 server 块
 sudo nginx -t && sudo nginx -s reload
 ```
 
@@ -146,9 +146,10 @@ $env:GOCACHE="$env:TEMP\auproxy-gocache"
 go -C server test -v ./...
 go -C server build -o bin/auproxy-relay.exe ./cmd/auproxy-relay
 
-# 2. .NET 核心库、单文件 BepInEx 插件构建
+# 2. .NET 核心库、单文件 BepInEx 插件构建（首次克隆请先执行 restore，测试工程需要 .NET 8 SDK）
 $env:DOTNET_CLI_TELEMETRY_OPTOUT='1'
 $env:NUGET_PACKAGES="$PWD\.nuget\packages"
+dotnet restore AUProxy.sln
 dotnet build AUProxy.sln --no-restore -c Release
 
 # 3. .NET 单元测试与 C# ⇄ Go 跨语言端到端集成测试（含断流无感重连、补发、0x00 丢弃与 UDP 源端口保持验证）
@@ -156,3 +157,15 @@ dotnet test client/AUProxy.Tests/AUProxy.Tests.csproj --no-restore -c Release --
 ```
 
 编译产物：`client/AUProxy.Plugin/bin/Release/net6.0/AUProxy.Plugin.dll`（已内嵌 `AUProxy.Core` 源码，无需额外附带 `AUProxy.Core.dll`）。
+
+---
+
+## 完整文档
+
+详细文档位于 [doc/](doc/README.md) 目录：
+
+- [架构设计与性能优化](doc/architecture.md)
+- [AUProxy v1 协议规范](doc/protocol.md)
+- [客户端安装与使用指南](doc/client-guide.md)
+- [服务端部署与调优指南](doc/deployment.md)
+- [开发、构建与故障排查](doc/development.md)

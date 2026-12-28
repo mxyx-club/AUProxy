@@ -2,6 +2,8 @@ package session
 
 import (
 	"sync"
+
+	"github.com/auproxy/server/internal/protocol"
 )
 
 // ReplayItem stores a sequenced UDP datagram awaiting peer acknowledgment.
@@ -10,19 +12,25 @@ type ReplayItem struct {
 	Payload []byte
 }
 
-// ReplayBuffer stores outbound sequenced frames in monotonic order and enforces
-// both frame count and total byte bounds.
+// ReplayBuffer stores outbound sequenced frames in a fixed-capacity circular ring
+// in monotonic order and enforces both frame count and total byte bounds.
+// Payloads are immutable once pushed so ReplayAfterInto snapshots remain safe
+// even while Ack concurrently advances the ring head.
 type ReplayBuffer struct {
 	mu        sync.Mutex
 	maxFrames int
 	maxBytes  int
-	nextSeq   uint32
-	curBytes  int
-	evicted   uint64
-	items     []ReplayItem
+	nextSeq       uint32
+	curBytes      int
+	evicted       uint64
+	maxEvictedSeq uint32
+	maxAckedSeq   uint32
+	ring          []ReplayItem
+	head      int
+	count     int
 }
 
-// NewReplayBuffer constructs a bounded replay buffer starting sequence numbers at 1.
+// NewReplayBuffer constructs a bounded ring-based replay buffer starting sequence numbers at 1.
 func NewReplayBuffer(maxFrames, maxBytes int) *ReplayBuffer {
 	if maxFrames <= 0 {
 		maxFrames = 512
@@ -34,7 +42,7 @@ func NewReplayBuffer(maxFrames, maxBytes int) *ReplayBuffer {
 		maxFrames: maxFrames,
 		maxBytes:  maxBytes,
 		nextSeq:   1,
-		items:     make([]ReplayItem, 0, minInt(maxFrames, 64)),
+		ring:      make([]ReplayItem, maxFrames),
 	}
 }
 
@@ -50,20 +58,22 @@ func (b *ReplayBuffer) Push(payload []byte) uint32 {
 	seq := b.nextSeq
 	b.nextSeq++
 	if b.nextSeq == 0 {
-		// Wrap defensively to avoid seq == 0 (invalid per wire protocol).
+		// Defensive guard against seq == 0 (invalid per wire protocol); single-session seqs are 1..2^32-1 (wraparound not supported).
 		b.nextSeq = 1
 	}
 
-	b.items = append(b.items, ReplayItem{Seq: seq, Payload: cp})
+	if b.count >= b.maxFrames {
+		b.evictHeadLocked()
+	}
+
+	tail := (b.head + b.count) % len(b.ring)
+	b.ring[tail] = ReplayItem{Seq: seq, Payload: cp}
+	b.count++
 	b.curBytes += len(cp)
 
-	for len(b.items) > 1 && (len(b.items) > b.maxFrames || b.curBytes > b.maxBytes) {
-		b.curBytes -= len(b.items[0].Payload)
-		b.items[0].Payload = nil
-		b.items = b.items[1:]
-		b.evicted++
+	for b.count > 1 && b.curBytes > b.maxBytes {
+		b.evictHeadLocked()
 	}
-	b.compactLocked()
 	return seq
 }
 
@@ -71,47 +81,135 @@ func (b *ReplayBuffer) Push(payload []byte) uint32 {
 func (b *ReplayBuffer) Ack(ackSeq uint32) int {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	return b.ackLocked(ackSeq)
+}
+
+// AckChecked atomically checks whether any frame with Seq > lastAck has been evicted.
+// If evicted is true, it leaves the buffer untouched and returns maxEvictedSeq;
+// otherwise it prunes frames with Seq <= lastAck and returns evicted=false.
+func (b *ReplayBuffer) AckChecked(lastAck uint32) (evicted bool, maxEvicted uint32) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.maxEvictedSeq > lastAck {
+		return true, b.maxEvictedSeq
+	}
+	b.ackLocked(lastAck)
+	return false, b.maxEvictedSeq
+}
+
+func (b *ReplayBuffer) ackLocked(ackSeq uint32) int {
+	effective := ackSeq
+	if last := b.lastAssignedLocked(); effective > last {
+		effective = last
+	}
+	if effective > b.maxAckedSeq {
+		b.maxAckedSeq = effective
+	}
 
 	cut := 0
-	for cut < len(b.items) && b.items[cut].Seq <= ackSeq {
-		b.curBytes -= len(b.items[cut].Payload)
-		b.items[cut].Payload = nil
+	for b.count > 0 && b.ring[b.head].Seq <= ackSeq {
+		b.curBytes -= len(b.ring[b.head].Payload)
+		b.ring[b.head] = ReplayItem{}
+		b.head++
+		if b.head == len(b.ring) {
+			b.head = 0
+		}
+		b.count--
 		cut++
-	}
-	if cut > 0 {
-		b.items = b.items[cut:]
-		b.compactLocked()
 	}
 	return cut
 }
 
-// ReplayAfter returns copies of all buffered frames with Seq > lastAck in order.
-func (b *ReplayBuffer) ReplayAfter(lastAck uint32) []ReplayItem {
+// MaxAckedSeq returns the highest acknowledged sequence number (clamped to assigned seqs).
+func (b *ReplayBuffer) MaxAckedSeq() uint32 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.maxAckedSeq
+}
+
+// ReplayAfterInto appends all buffered frames with Seq > lastAck in order to dst[:0],
+// reusing dst's backing array when possible.
+func (b *ReplayBuffer) ReplayAfterInto(lastAck uint32, dst []ReplayItem) []ReplayItem {
+	out := dst[:0]
+
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
+	return b.replayAfterLocked(lastAck, out)
+}
+
+// ReplayAfterCheckedInto atomically checks for unacknowledged eviction beyond cursor
+// and snapshots all buffered frames with Seq > cursor into dst[:0].
+func (b *ReplayBuffer) ReplayAfterCheckedInto(cursor uint32, dst []ReplayItem) (out []ReplayItem, gap bool, maxEvicted uint32) {
+	out = dst[:0]
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	if b.maxEvictedSeq > cursor {
+		return out, true, b.maxEvictedSeq
+	}
+	return b.replayAfterLocked(cursor, out), false, b.maxEvictedSeq
+}
+
+func (b *ReplayBuffer) replayAfterLocked(lastAck uint32, out []ReplayItem) []ReplayItem {
+	if b.count == 0 {
+		return out
+	}
+
+	newestIdx := (b.head + b.count - 1) % len(b.ring)
+	newestSeq := b.ring[newestIdx].Seq
+	if newestSeq <= lastAck {
+		return out
+	}
+
+	headSeq := b.ring[b.head].Seq
 	start := 0
-	for start < len(b.items) && b.items[start].Seq <= lastAck {
-		start++
+	if headSeq > lastAck {
+		start = 0
+	} else if headSeq <= newestSeq {
+		diff := uint64(lastAck-headSeq) + 1
+		if diff < uint64(b.count) &&
+			b.ring[(b.head+int(diff))%len(b.ring)].Seq > lastAck &&
+			(diff == 0 || b.ring[(b.head+int(diff)-1)%len(b.ring)].Seq <= lastAck) {
+			start = int(diff)
+		} else {
+			start = b.linearSearchStartLocked(lastAck)
+		}
+	} else {
+		start = b.linearSearchStartLocked(lastAck)
 	}
-	if start >= len(b.items) {
-		return nil
+
+	remaining := b.count - start
+	if remaining <= 0 {
+		return out
 	}
-	out := make([]ReplayItem, len(b.items)-start)
-	for i := start; i < len(b.items); i++ {
-		out[i-start] = ReplayItem{
-			Seq:     b.items[i].Seq,
-			Payload: b.items[i].Payload, // immutable once pushed
+
+	idx := (b.head + start) % len(b.ring)
+	for i := 0; i < remaining; i++ {
+		out = append(out, b.ring[idx])
+		idx++
+		if idx == len(b.ring) {
+			idx = 0
 		}
 	}
 	return out
+}
+
+// ReplayAfter returns copies of all buffered frames with Seq > lastAck in order.
+func (b *ReplayBuffer) ReplayAfter(lastAck uint32) []ReplayItem {
+	items := b.ReplayAfterInto(lastAck, nil)
+	if len(items) == 0 {
+		return nil
+	}
+	return items
 }
 
 // Len returns the number of currently buffered frames.
 func (b *ReplayBuffer) Len() int {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return len(b.items)
+	return b.count
 }
 
 // Evicted returns total frames dropped due to buffer capacity bounds.
@@ -121,99 +219,195 @@ func (b *ReplayBuffer) Evicted() uint64 {
 	return b.evicted
 }
 
+// MaxEvictedSeq returns the highest sequence number evicted from the buffer (0 if none).
+func (b *ReplayBuffer) MaxEvictedSeq() uint32 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.maxEvictedSeq
+}
+
+// HasEvictedAfter reports whether any frame with Seq > lastAck has been evicted.
+func (b *ReplayBuffer) HasEvictedAfter(lastAck uint32) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.maxEvictedSeq > lastAck
+}
+
 // LastAssignedSeq returns the highest sequence number assigned so far (0 if empty).
 func (b *ReplayBuffer) LastAssignedSeq() uint32 {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	return b.lastAssignedLocked()
+}
+
+func (b *ReplayBuffer) lastAssignedLocked() uint32 {
 	if b.nextSeq == 1 {
 		return 0
 	}
 	return b.nextSeq - 1
 }
 
-func (b *ReplayBuffer) compactLocked() {
-	if len(b.items) == 0 && cap(b.items) > 128 {
-		b.items = make([]ReplayItem, 0, minInt(b.maxFrames, 64))
-		return
+func (b *ReplayBuffer) evictHeadLocked() {
+	evictedSeq := b.ring[b.head].Seq
+	if evictedSeq > b.maxEvictedSeq {
+		b.maxEvictedSeq = evictedSeq
 	}
-	if cap(b.items) > 128 && len(b.items)*4 < cap(b.items) {
-		shrunk := make([]ReplayItem, len(b.items), maxInt(len(b.items)*2, 64))
-		copy(shrunk, b.items)
-		b.items = shrunk
+	b.curBytes -= len(b.ring[b.head].Payload)
+	b.ring[b.head] = ReplayItem{}
+	b.head++
+	if b.head == len(b.ring) {
+		b.head = 0
 	}
+	b.count--
+	b.evicted++
 }
 
-// UnreliableQueue is a bounded FIFO queue for Hazel 0x00 unreliable datagrams.
+func (b *ReplayBuffer) linearSearchStartLocked(lastAck uint32) int {
+	idx := b.head
+	for i := 0; i < b.count; i++ {
+		if b.ring[idx].Seq > lastAck {
+			return i
+		}
+		idx++
+		if idx == len(b.ring) {
+			idx = 0
+		}
+	}
+	return b.count
+}
+
+var unreliableBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, protocol.MaxUdpPayloadSize)
+		return &buf
+	},
+}
+
+func getUnreliableBuf(n int) []byte {
+	if n > protocol.MaxUdpPayloadSize {
+		return make([]byte, n)
+	}
+	bp := unreliableBufPool.Get().(*[]byte)
+	return (*bp)[:n]
+}
+
+// ReleaseUnreliableBuffer returns a buffer previously obtained from UnreliableQueue.TryDequeue
+// back to the shared pool once the caller finishes reading it.
+func ReleaseUnreliableBuffer(buf []byte) {
+	if buf == nil {
+		return
+	}
+	c := cap(buf)
+	if c < protocol.MaxUdpPayloadSize || c > protocol.MaxUdpPayloadSize*2 {
+		return
+	}
+	full := buf[:c]
+	unreliableBufPool.Put(&full)
+}
+
+// UnreliableQueue is a fixed-capacity circular FIFO ring queue for Hazel 0x00 unreliable datagrams.
 // When full, it evicts the oldest datagram to preserve the newest game state.
 type UnreliableQueue struct {
 	mu      sync.Mutex
 	maxSize int
-	items   [][]byte
+	ring    [][]byte
+	head    int
+	count   int
 	dropped uint64
 }
 
-// NewUnreliableQueue constructs a bounded queue that drops oldest entries on overflow.
+// NewUnreliableQueue constructs a bounded ring queue that drops oldest entries on overflow.
 func NewUnreliableQueue(maxSize int) *UnreliableQueue {
 	if maxSize <= 0 {
 		maxSize = 16
 	}
 	return &UnreliableQueue{
 		maxSize: maxSize,
-		items:   make([][]byte, 0, maxSize),
+		ring:    make([][]byte, maxSize),
 	}
 }
 
-// Enqueue appends a copy of payload, evicting the oldest entry if the queue is full.
+// Enqueue appends a pooled copy of payload, evicting the oldest entry if the queue is full.
 // Returns true if an older packet was evicted.
 func (q *UnreliableQueue) Enqueue(payload []byte) bool {
-	cp := make([]byte, len(payload))
+	cp := getUnreliableBuf(len(payload))
 	copy(cp, payload)
 
-	q.mu.Lock()
-	defer q.mu.Unlock()
-
+	var evictedBuf []byte
 	evicted := false
-	if len(q.items) >= q.maxSize {
-		q.items[0] = nil
-		q.items = q.items[1:]
+
+	q.mu.Lock()
+	if q.count >= q.maxSize {
+		evictedBuf = q.ring[q.head]
+		q.ring[q.head] = nil
+		q.head++
+		if q.head == len(q.ring) {
+			q.head = 0
+		}
+		q.count--
 		q.dropped++
 		evicted = true
 	}
-	q.items = append(q.items, cp)
+
+	tail := (q.head + q.count) % len(q.ring)
+	q.ring[tail] = cp
+	q.count++
+	q.mu.Unlock()
+
+	if evictedBuf != nil {
+		ReleaseUnreliableBuffer(evictedBuf)
+	}
 	return evicted
 }
 
 // TryDequeue pops the oldest queued datagram if available.
+// Callers may invoke ReleaseUnreliableBuffer once finished with the returned slice.
 func (q *UnreliableQueue) TryDequeue() ([]byte, bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
-	if len(q.items) == 0 {
+	if q.count == 0 {
 		return nil, false
 	}
-	item := q.items[0]
-	q.items[0] = nil
-	q.items = q.items[1:]
-	if len(q.items) == 0 {
-		q.items = q.items[:0]
+	item := q.ring[q.head]
+	q.ring[q.head] = nil
+	q.head++
+	if q.head == len(q.ring) {
+		q.head = 0
 	}
+	q.count--
 	return item, true
 }
 
 // Clear drops all queued unreliable packets and counts them as dropped.
 func (q *UnreliableQueue) Clear() int {
 	q.mu.Lock()
-	defer q.mu.Unlock()
-
-	n := len(q.items)
+	n := q.count
 	if n == 0 {
+		q.mu.Unlock()
 		return 0
 	}
-	for i := range q.items {
-		q.items[i] = nil
+
+	toRelease := make([][]byte, 0, n)
+	idx := q.head
+	for i := 0; i < q.count; i++ {
+		if q.ring[idx] != nil {
+			toRelease = append(toRelease, q.ring[idx])
+			q.ring[idx] = nil
+		}
+		idx++
+		if idx == len(q.ring) {
+			idx = 0
+		}
 	}
-	q.items = q.items[:0]
+	q.head = 0
+	q.count = 0
 	q.dropped += uint64(n)
+	q.mu.Unlock()
+
+	for _, buf := range toRelease {
+		ReleaseUnreliableBuffer(buf)
+	}
 	return n
 }
 
@@ -221,7 +415,7 @@ func (q *UnreliableQueue) Clear() int {
 func (q *UnreliableQueue) Len() int {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	return len(q.items)
+	return q.count
 }
 
 // Dropped returns the cumulative count of dropped unreliable packets.
@@ -229,18 +423,4 @@ func (q *UnreliableQueue) Dropped() uint64 {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	return q.dropped
-}
-
-func minInt(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
-}
-
-func maxInt(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
 }

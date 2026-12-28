@@ -1,12 +1,23 @@
 package config
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
+	"net/netip"
 	"os"
+	"path"
 	"strconv"
 	"strings"
+	"time"
+)
+
+const (
+	nodeResolveTimeout        = 3 * time.Second
+	ClientIdleWatchdogSeconds = 15
 )
 
 // Config defines runtime settings for the AUProxy WSS->UDP relay server.
@@ -18,6 +29,7 @@ type Config struct {
 	DefaultNode                string            `json:"default_node"`
 	Nodes                      map[string]string `json:"nodes"`
 	TrustProxyHeaders          bool              `json:"trust_proxy_headers"`
+	TrustedProxyCIDRs          []string          `json:"trusted_proxy_cidrs,omitempty"`
 	MaxSessions                int               `json:"max_sessions"`
 	MaxSessionsPerIP           int               `json:"max_sessions_per_ip"`
 	ResumeGraceSeconds         int               `json:"resume_grace_seconds"`
@@ -29,6 +41,8 @@ type Config struct {
 	UnreliableQueueSize        int               `json:"unreliable_queue_size"`
 	DropUnreliableOnCongestion bool              `json:"drop_unreliable_on_congestion"`
 	LogPackets                 bool              `json:"log_packets"`
+
+	trustedNets []*net.IPNet
 }
 
 // Default returns safe production defaults for a single local Impostor instance.
@@ -43,12 +57,12 @@ func Default() *Config {
 		TrustProxyHeaders:          true,
 		MaxSessions:                200,
 		MaxSessionsPerIP:           8,
-		ResumeGraceSeconds:         30,
+		ResumeGraceSeconds:         45,
 		IdleKeepaliveSeconds:       5,
 		ReadTimeoutSeconds:         20,
 		WriteTimeoutSeconds:        10,
 		ReplayMaxFrames:            512,
-		ReplayMaxBytes:             512 * 1024,
+		ReplayMaxBytes:             524288,
 		UnreliableQueueSize:        16,
 		DropUnreliableOnCongestion: true,
 		LogPackets:                 false,
@@ -65,8 +79,13 @@ func Load(path string) (*Config, error) {
 		if err != nil {
 			return nil, fmt.Errorf("read config %q: %w", path, err)
 		}
-		if err := json.Unmarshal(raw, cfg); err != nil {
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(cfg); err != nil {
 			return nil, fmt.Errorf("parse config %q: %w", path, err)
+		}
+		if err := dec.Decode(&struct{}{}); err != io.EOF {
+			return nil, fmt.Errorf("parse config %q: unexpected trailing data", path)
 		}
 	}
 
@@ -99,6 +118,7 @@ func applyEnv(cfg *Config) error {
 	}
 	if v := strings.TrimSpace(os.Getenv("AUPROXY_NODES")); v != "" {
 		nodes := make(map[string]string)
+		firstNode := ""
 		for _, pair := range strings.Split(v, ",") {
 			pair = strings.TrimSpace(pair)
 			if pair == "" {
@@ -113,15 +133,15 @@ func applyEnv(cfg *Config) error {
 			if name == "" || addr == "" {
 				return fmt.Errorf("invalid AUPROXY_NODES entry %q", pair)
 			}
+			if firstNode == "" {
+				firstNode = name
+			}
 			nodes[name] = addr
 		}
 		if len(nodes) > 0 {
 			cfg.Nodes = nodes
 			if _, ok := cfg.Nodes[cfg.DefaultNode]; !ok {
-				for k := range cfg.Nodes {
-					cfg.DefaultNode = k
-					break
-				}
+				cfg.DefaultNode = firstNode
 			}
 		}
 	}
@@ -135,16 +155,20 @@ func applyEnv(cfg *Config) error {
 	return nil
 }
 
-// Validate checks all configuration invariants and resolves node addresses.
+// Validate checks all configuration invariants, parses trusted proxy CIDRs,
+// and resolves node addresses with a bounded timeout.
 func (c *Config) Validate() error {
 	if strings.TrimSpace(c.ListenAddr) == "" {
 		return fmt.Errorf("listen_addr must not be empty")
 	}
-	if !strings.HasPrefix(c.WsPath, "/") {
-		return fmt.Errorf("ws_path must start with '/'")
+	if err := validateEndpointPath("ws_path", c.WsPath); err != nil {
+		return err
 	}
-	if !strings.HasPrefix(c.HealthPath, "/") {
-		return fmt.Errorf("health_path must start with '/'")
+	if err := validateEndpointPath("health_path", c.HealthPath); err != nil {
+		return err
+	}
+	if c.WsPath == c.HealthPath {
+		return fmt.Errorf("ws_path and health_path must not be identical")
 	}
 	if len(c.Nodes) == 0 {
 		return fmt.Errorf("at least one node must be configured in nodes")
@@ -159,10 +183,17 @@ func (c *Config) Validate() error {
 		if strings.TrimSpace(name) == "" {
 			return fmt.Errorf("node name must not be empty")
 		}
-		if _, err := net.ResolveUDPAddr("udp", addr); err != nil {
+		if _, err := ResolveUDPAddrWithTimeout(addr, nodeResolveTimeout); err != nil {
 			return fmt.Errorf("invalid UDP address for node %q (%q): %w", name, addr, err)
 		}
 	}
+
+	nets, err := parseCIDRs(c.TrustedProxyCIDRs)
+	if err != nil {
+		return err
+	}
+	c.trustedNets = nets
+
 	if c.MaxSessions <= 0 {
 		return fmt.Errorf("max_sessions must be > 0")
 	}
@@ -177,6 +208,12 @@ func (c *Config) Validate() error {
 	}
 	if c.ReadTimeoutSeconds <= 0 {
 		return fmt.Errorf("read_timeout_seconds must be > 0")
+	}
+	if c.IdleKeepaliveSeconds >= c.ReadTimeoutSeconds {
+		return fmt.Errorf("idle_keepalive_seconds must be less than read_timeout_seconds")
+	}
+	if c.IdleKeepaliveSeconds >= ClientIdleWatchdogSeconds {
+		return fmt.Errorf("idle_keepalive_seconds (%d) must be less than client idle watchdog (%d)", c.IdleKeepaliveSeconds, ClientIdleWatchdogSeconds)
 	}
 	if c.WriteTimeoutSeconds <= 0 {
 		return fmt.Errorf("write_timeout_seconds must be > 0")
@@ -193,6 +230,38 @@ func (c *Config) Validate() error {
 	return nil
 }
 
+// IsTrustedProxyIP reports whether forwarding headers from ip should be trusted.
+// When trusted_proxy_cidrs is empty, only loopback proxies are trusted by default.
+func (c *Config) IsTrustedProxyIP(ip net.IP) bool {
+	if !c.TrustProxyHeaders || ip == nil {
+		return false
+	}
+
+	if len(c.trustedNets) > 0 {
+		for _, n := range c.trustedNets {
+			if n.Contains(ip) {
+				return true
+			}
+		}
+		return false
+	}
+
+	if len(c.TrustedProxyCIDRs) > 0 {
+		nets, err := parseCIDRs(c.TrustedProxyCIDRs)
+		if err != nil {
+			return false
+		}
+		for _, n := range nets {
+			if n.Contains(ip) {
+				return true
+			}
+		}
+		return false
+	}
+
+	return ip.IsLoopback()
+}
+
 // ResolveNode maps a requested node alias to a whitelisted UDP target address.
 // Empty node resolves to DefaultNode. Raw IP:port injection is never allowed.
 func (c *Config) ResolveNode(requested string) (canonical string, udpAddr string, ok bool) {
@@ -205,4 +274,82 @@ func (c *Config) ResolveNode(requested string) (canonical string, udpAddr string
 		return "", "", false
 	}
 	return key, addr, true
+}
+
+// ResolveUDPAddrWithTimeout resolves host:port using a fast path for numeric IPs
+// and a context-bounded lookup for DNS hostnames.
+func ResolveUDPAddrWithTimeout(addr string, timeout time.Duration) (*net.UDPAddr, error) {
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port <= 0 || port > 65535 {
+		return nil, fmt.Errorf("invalid UDP port %q", portStr)
+	}
+
+	if parsed, parseErr := netip.ParseAddr(host); parseErr == nil {
+		return &net.UDPAddr{
+			IP:   net.IP(parsed.AsSlice()),
+			Port: port,
+			Zone: parsed.Zone(),
+		}, nil
+	}
+
+	if timeout <= 0 {
+		timeout = nodeResolveTimeout
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("no IP addresses found for %q", host)
+	}
+	return &net.UDPAddr{
+		IP:   ips[0].IP,
+		Port: port,
+		Zone: ips[0].Zone,
+	}, nil
+}
+
+func validateEndpointPath(fieldName, p string) error {
+	if p == "" || !strings.HasPrefix(p, "/") {
+		return fmt.Errorf("%s must start with '/'", fieldName)
+	}
+	if p == "/" {
+		return fmt.Errorf("%s must not be '/'", fieldName)
+	}
+	for i := 0; i < len(p); i++ {
+		ch := p[i]
+		if ch < 0x20 || ch == 0x7f || strings.ContainsRune(" \t\r\n?#{}*\\", rune(ch)) {
+			return fmt.Errorf("%s contains invalid character %q", fieldName, ch)
+		}
+	}
+	if path.Clean(p) != p {
+		return fmt.Errorf("%s must be a clean static path without trailing slash, '//', or dot segments: %q", fieldName, p)
+	}
+	return nil
+}
+
+func parseCIDRs(rawList []string) ([]*net.IPNet, error) {
+	if len(rawList) == 0 {
+		return nil, nil
+	}
+	nets := make([]*net.IPNet, 0, len(rawList))
+	for _, raw := range rawList {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		_, ipNet, err := net.ParseCIDR(trimmed)
+		if err != nil {
+			return nil, fmt.Errorf("invalid trusted_proxy_cidrs entry %q: %w", raw, err)
+		}
+		nets = append(nets, ipNet)
+	}
+	return nets, nil
 }

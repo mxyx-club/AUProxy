@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 )
 
 const (
@@ -17,6 +18,10 @@ const (
 	TypeClose          byte = 0x05
 
 	WelcomeFlagResumed byte = 0x01
+
+	CloseReasonNormal           byte = 0
+	CloseReasonResumeIncomplete byte = 2
+	CloseReasonSessionMismatch  byte = 3
 
 	MaxUdpPayloadSize = 2048
 	MaxWsFrameSize    = 2064
@@ -53,65 +58,107 @@ func IsHazelUnreliable(payload []byte) bool {
 	return len(payload) > 0 && payload[0] == 0x00
 }
 
-// Encode serializes a Frame into a big-endian binary WebSocket payload.
-func Encode(f Frame) ([]byte, error) {
+func encodedLength(f Frame) (int, error) {
 	switch f.Type {
 	case TypeDataSequenced:
 		if f.Seq == 0 {
-			return nil, ErrInvalidSeq
+			return 0, ErrInvalidSeq
 		}
 		if len(f.Payload) == 0 {
-			return nil, ErrPayloadEmpty
+			return 0, ErrPayloadEmpty
 		}
 		if len(f.Payload) > MaxUdpPayloadSize {
-			return nil, ErrPayloadTooLarge
+			return 0, ErrPayloadTooLarge
 		}
-		buf := make([]byte, HeaderLenSequenced+len(f.Payload))
-		buf[0] = TypeDataSequenced
-		binary.BigEndian.PutUint32(buf[1:5], f.Seq)
-		binary.BigEndian.PutUint32(buf[5:9], f.Ack)
-		copy(buf[9:], f.Payload)
-		return buf, nil
+		return HeaderLenSequenced + len(f.Payload), nil
 
 	case TypeDataUnreliable:
 		if len(f.Payload) == 0 {
-			return nil, ErrPayloadEmpty
+			return 0, ErrPayloadEmpty
 		}
 		if len(f.Payload) > MaxUdpPayloadSize {
-			return nil, ErrPayloadTooLarge
+			return 0, ErrPayloadTooLarge
 		}
-		buf := make([]byte, HeaderLenUnreliable+len(f.Payload))
-		buf[0] = TypeDataUnreliable
-		binary.BigEndian.PutUint32(buf[1:5], f.Ack)
-		copy(buf[5:], f.Payload)
-		return buf, nil
+		return HeaderLenUnreliable + len(f.Payload), nil
 
 	case TypeAck:
-		buf := make([]byte, LenAck)
-		buf[0] = TypeAck
-		binary.BigEndian.PutUint32(buf[1:5], f.Ack)
-		return buf, nil
+		return LenAck, nil
 
 	case TypeWelcome:
-		buf := make([]byte, LenWelcome)
-		buf[0] = TypeWelcome
-		buf[1] = f.Flags
-		binary.BigEndian.PutUint32(buf[2:6], f.Ack)
-		return buf, nil
+		return LenWelcome, nil
 
 	case TypeClose:
 		if HeaderLenClose+len(f.Payload) > MaxWsFrameSize {
-			return nil, ErrFrameTooLarge
+			return 0, ErrFrameTooLarge
 		}
-		buf := make([]byte, HeaderLenClose+len(f.Payload))
-		buf[0] = TypeClose
-		buf[1] = f.Reason
-		copy(buf[2:], f.Payload)
-		return buf, nil
+		return HeaderLenClose + len(f.Payload), nil
 
 	default:
-		return nil, fmt.Errorf("%w: 0x%02x", ErrUnknownType, f.Type)
+		return 0, fmt.Errorf("%w: 0x%02x", ErrUnknownType, f.Type)
 	}
+}
+
+// EncodeTo serializes a Frame directly into dst without allocating.
+// Returns io.ErrShortBuffer if len(dst) is smaller than the encoded frame size.
+func EncodeTo(dst []byte, f Frame) (int, error) {
+	n, err := encodedLength(f)
+	if err != nil {
+		return 0, err
+	}
+	if len(dst) < n {
+		return 0, io.ErrShortBuffer
+	}
+
+	switch f.Type {
+	case TypeDataSequenced:
+		dst[0] = TypeDataSequenced
+		binary.BigEndian.PutUint32(dst[1:5], f.Seq)
+		binary.BigEndian.PutUint32(dst[5:9], f.Ack)
+		copy(dst[HeaderLenSequenced:n], f.Payload)
+		return n, nil
+
+	case TypeDataUnreliable:
+		dst[0] = TypeDataUnreliable
+		binary.BigEndian.PutUint32(dst[1:5], f.Ack)
+		copy(dst[HeaderLenUnreliable:n], f.Payload)
+		return n, nil
+
+	case TypeAck:
+		dst[0] = TypeAck
+		binary.BigEndian.PutUint32(dst[1:5], f.Ack)
+		return n, nil
+
+	case TypeWelcome:
+		dst[0] = TypeWelcome
+		dst[1] = f.Flags
+		binary.BigEndian.PutUint32(dst[2:6], f.Ack)
+		return n, nil
+
+	case TypeClose:
+		dst[0] = TypeClose
+		dst[1] = f.Reason
+		if len(f.Payload) > 0 {
+			copy(dst[HeaderLenClose:n], f.Payload)
+		}
+		return n, nil
+
+	default:
+		return 0, fmt.Errorf("%w: 0x%02x", ErrUnknownType, f.Type)
+	}
+}
+
+// Encode serializes a Frame into a newly allocated big-endian binary WebSocket payload.
+func Encode(f Frame) ([]byte, error) {
+	n, err := encodedLength(f)
+	if err != nil {
+		return nil, err
+	}
+	buf := make([]byte, n)
+	_, err = EncodeTo(buf, f)
+	if err != nil {
+		return nil, err
+	}
+	return buf, nil
 }
 
 // Decode parses a big-endian binary WebSocket payload into a Frame.

@@ -10,7 +10,7 @@ internal static class ProxySessionManager
 {
     private static readonly object SyncRoot = new();
     private static ProxyConfigModel _configModel = new(string.Empty);
-    private static LocalUdpWssBridge? _activeBridge;
+    private static volatile LocalUdpWssBridge? _activeBridge;
     private static IBridgeLogger _logger = NullBridgeLogger.Instance;
 
     public static ResolvedRoute? LastAttemptedRoute { get; private set; }
@@ -48,6 +48,8 @@ internal static class ProxySessionManager
 
         lock (SyncRoot)
             _configModel = model;
+
+        model.PrewarmDnsCache();
     }
 
     public static void RecordAttempt(string originalAddress, ushort originalPort, bool originalDtls, ResolvedRoute? matchedRoute)
@@ -75,7 +77,8 @@ internal static class ProxySessionManager
             logger = _logger;
         }
 
-        previous?.Dispose();
+        if (previous != null)
+            DisposeInBackground(previous, logger);
 
         var bridge = new LocalUdpWssBridge(
             route: route,
@@ -92,7 +95,7 @@ internal static class ProxySessionManager
         return bridge;
     }
 
-    public static void StopActive(string reason)
+    public static void StopActive(string reason, bool synchronous = false)
     {
         LocalUdpWssBridge? bridge;
         IBridgeLogger logger;
@@ -108,15 +111,33 @@ internal static class ProxySessionManager
             return;
 
         logger.Info($"[AUProxy] Stopping active bridge ({reason}).");
-        bridge.Dispose();
+        if (synchronous)
+        {
+            bridge.Dispose();
+            return;
+        }
+
+        DisposeInBackground(bridge, logger);
+    }
+
+    private static void DisposeInBackground(LocalUdpWssBridge bridge, IBridgeLogger logger)
+    {
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                bridge.Dispose();
+            }
+            catch (Exception ex)
+            {
+                logger.Warn($"[AUProxy] Background bridge dispose failed: {ex.Message}");
+            }
+        });
     }
 
     public static BridgeStats? GetActiveStats()
     {
-        LocalUdpWssBridge? bridge;
-        lock (SyncRoot)
-            bridge = _activeBridge;
-
+        var bridge = _activeBridge;
         return bridge?.GetStats();
     }
 
@@ -138,10 +159,7 @@ internal static class ProxySessionManager
 
     public static string GetStatusTag()
     {
-        LocalUdpWssBridge? bridge;
-        lock (SyncRoot)
-            bridge = _activeBridge;
-
+        var bridge = _activeBridge;
         if (bridge == null)
             return string.Empty;
 

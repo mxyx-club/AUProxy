@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/auproxy/server/internal/config"
 	"github.com/auproxy/server/internal/protocol"
@@ -34,6 +36,7 @@ func NewServer(cfg *config.Config, logger *log.Logger) *Server {
 		upgrader: websocket.Upgrader{
 			ReadBufferSize:    4096,
 			WriteBufferSize:   4096,
+			WriteBufferPool:   &sync.Pool{},
 			EnableCompression: false, // Never compress high-frequency small game packets.
 			CheckOrigin:       func(r *http.Request) bool { return true },
 		},
@@ -100,8 +103,21 @@ func (s *Server) handleTunnel(w http.ResponseWriter, r *http.Request) {
 		clientLastAck = uint32(parsed)
 	}
 
+	resumeOnly := false
+	if rawResume := strings.TrimSpace(query.Get("resume")); rawResume != "" {
+		switch rawResume {
+		case "0", "false":
+			resumeOnly = false
+		case "1", "true":
+			resumeOnly = true
+		default:
+			http.Error(w, "invalid resume flag", http.StatusBadRequest)
+			return
+		}
+	}
+
 	clientIP := s.extractClientIP(r)
-	if err := s.manager.Precheck(sid, secret, nodeName, clientIP); err != nil {
+	if err := s.manager.Precheck(sid, secret, nodeName, clientIP, resumeOnly); err != nil {
 		s.writeSessionError(w, err)
 		return
 	}
@@ -115,8 +131,13 @@ func (s *Server) handleTunnel(w http.ResponseWriter, r *http.Request) {
 		_ = tc.SetNoDelay(true)
 	}
 
-	sess, resumed, err := s.manager.AcquireOrResume(sid, secret, nodeName, udpAddr, clientIP)
+	sess, resumed, err := s.manager.AcquireOrResume(sid, secret, nodeName, udpAddr, clientIP, resumeOnly)
 	if err != nil {
+		if errors.Is(err, session.ErrSessionNotFound) {
+			writeProtocolCloseBestEffort(ws, protocol.CloseReasonSessionMismatch, "session expired")
+			_ = ws.Close()
+			return
+		}
 		closeCode := websocket.ClosePolicyViolation
 		if errors.Is(err, session.ErrTooManySessions) {
 			closeCode = websocket.CloseTryAgainLater
@@ -128,7 +149,20 @@ func (s *Server) handleTunnel(w http.ResponseWriter, r *http.Request) {
 
 	readerDone, err := sess.AttachWS(ws, clientLastAck, clientIP, resumed)
 	if err != nil {
-		_ = ws.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, err.Error()))
+		if errors.Is(err, session.ErrResumeIncomplete) || errors.Is(err, session.ErrSessionMismatch) {
+			// AttachWS already sent binary CLOSE(reason=2 or 3) and closed the WebSocket.
+			return
+		}
+		if errors.Is(err, session.ErrSessionClosed) {
+			writeProtocolCloseBestEffort(ws, protocol.CloseReasonSessionMismatch, "session expired")
+			_ = ws.Close()
+			return
+		}
+		closeCode := websocket.CloseNormalClosure
+		if errors.Is(err, session.ErrTooManySessions) {
+			closeCode = websocket.CloseTryAgainLater
+		}
+		_ = ws.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(closeCode, err.Error()))
 		_ = ws.Close()
 		return
 	}
@@ -137,8 +171,30 @@ func (s *Server) handleTunnel(w http.ResponseWriter, r *http.Request) {
 	<-readerDone
 }
 
+func writeProtocolCloseBestEffort(ws *websocket.Conn, reason byte, msg string) {
+	var buf [protocol.MaxWsFrameSize]byte
+	payload := []byte(msg)
+	if len(payload) > protocol.MaxWsFrameSize-protocol.HeaderLenClose {
+		payload = payload[:protocol.MaxWsFrameSize-protocol.HeaderLenClose]
+	}
+	n, err := protocol.EncodeTo(buf[:], protocol.Frame{
+		Type:    protocol.TypeClose,
+		Reason:  reason,
+		Payload: payload,
+	})
+	if err != nil {
+		return
+	}
+	_ = ws.SetWriteDeadline(time.Now().Add(time.Second))
+	_ = ws.WriteMessage(websocket.BinaryMessage, buf[:n])
+}
+
 func (s *Server) writeSessionError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, session.ErrServerDraining):
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+	case errors.Is(err, session.ErrSessionNotFound):
+		http.Error(w, err.Error(), http.StatusGone)
 	case errors.Is(err, session.ErrInvalidSecret):
 		http.Error(w, err.Error(), http.StatusForbidden)
 	case errors.Is(err, session.ErrTooManySessions):
@@ -160,18 +216,34 @@ func (s *Server) extractClientIP(r *http.Request) string {
 	}
 
 	peerIP := net.ParseIP(remoteHost)
-	if peerIP == nil || (!peerIP.IsLoopback() && !peerIP.IsPrivate()) {
+	if !s.cfg.IsTrustedProxyIP(peerIP) {
 		return remoteHost
 	}
 
-	if realIP := strings.TrimSpace(r.Header.Get("X-Real-IP")); realIP != "" {
-		if parsed := net.ParseIP(realIP); parsed != nil {
-			return parsed.String()
+	// Prefer X-Forwarded-For right-to-left skipping trusted proxies so multi-hop
+	// proxies/CDNs do not collapse all players onto an outer proxy's X-Real-IP.
+	if xffValues := r.Header.Values("X-Forwarded-For"); len(xffValues) > 0 {
+		var hops []string
+		for _, headerVal := range xffValues {
+			for _, part := range strings.Split(headerVal, ",") {
+				hops = append(hops, strings.TrimSpace(part))
+			}
+		}
+		for i := len(hops) - 1; i >= 0; i-- {
+			if hops[i] == "" {
+				continue
+			}
+			parsed := net.ParseIP(hops[i])
+			if parsed == nil {
+				return remoteHost
+			}
+			if !s.cfg.IsTrustedProxyIP(parsed) {
+				return parsed.String()
+			}
 		}
 	}
-	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-		first := strings.TrimSpace(strings.Split(xff, ",")[0])
-		if parsed := net.ParseIP(first); parsed != nil {
+	if realIP := strings.TrimSpace(r.Header.Get("X-Real-IP")); realIP != "" {
+		if parsed := net.ParseIP(realIP); parsed != nil && !s.cfg.IsTrustedProxyIP(parsed) {
 			return parsed.String()
 		}
 	}

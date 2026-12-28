@@ -13,6 +13,11 @@ Restart=always
 RestartSec=3
 LimitNOFILE=65536
 
+# 内存软/硬上限保护（防止同机极端重放缓冲膨胀连带触发 OOM 杀死 Impostor）
+Environment="GOMEMLIMIT=200MiB"
+MemoryHigh=256M
+MemoryMax=384M
+
 # 安全加固（仅监听本地回环并通过 UDP 连接本地/内网 Impostor）
 NoNewPrivileges=true
 PrivateTmp=true

@@ -1,8 +1,12 @@
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
+using System.Net.WebSockets;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using AUProxy.Core.Config;
+using AUProxy.Core.Protocol;
 using AUProxy.Core.Transport;
 using Xunit;
 
@@ -209,6 +213,641 @@ public sealed class BridgeRelayIntegrationTests : IDisposable
 
         bridge.Stop();
         await WaitUntilAsync(async () => (await GetActiveSessionsAsync()) == 0, TimeSpan.FromSeconds(3));
+    }
+
+    [Fact]
+    public async Task ReconnectAfterServerGraceExpiry_FailsFast_AndCleansUpNewServerSession()
+    {
+        var shortGracePort = GetFreeTcpPort();
+        using var shortUdp = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        var shortUdpPort = ((IPEndPoint)shortUdp.Client.LocalEndPoint!).Port;
+
+        var tempCfg = Path.Combine(Path.GetTempPath(), $"auproxy-short-grace-{Guid.NewGuid():N}.json");
+        await File.WriteAllTextAsync(tempCfg, $$"""
+        {
+          "listen_addr": "127.0.0.1:{{shortGracePort}}",
+          "ws_path": "/ws-tunnel",
+          "health_path": "/healthz",
+          "relay_token": "{{RelayToken}}",
+          "default_node": "default",
+          "nodes": {
+            "default": "127.0.0.1:{{shortUdpPort}}"
+          },
+          "resume_grace_seconds": 1,
+          "idle_keepalive_seconds": 1,
+          "read_timeout_seconds": 5,
+          "write_timeout_seconds": 5
+        }
+        """);
+
+        using var shortProc = Process.Start(new ProcessStartInfo
+        {
+            FileName = FindRelayBinary(),
+            Arguments = $"-config \"{tempCfg}\"",
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true,
+        }) ?? throw new InvalidOperationException("Failed to start short-grace relay");
+
+        try
+        {
+            await WaitUntilAsync(async () =>
+            {
+                try
+                {
+                    using var r = await _http.GetAsync($"http://127.0.0.1:{shortGracePort}/healthz");
+                    return r.IsSuccessStatusCode;
+                }
+                catch { return false; }
+            }, TimeSpan.FromSeconds(5));
+
+            using var tcpProxy = new FaultInjectingTcpProxy(shortGracePort);
+            tcpProxy.Start();
+
+            var route = new ResolvedRoute("short.test", 22023, "default", $"ws://127.0.0.1:{tcpProxy.Port}/ws-tunnel");
+            using var bridge = new LocalUdpWssBridge(
+                route: route,
+                relayToken: RelayToken,
+                resumeTimeoutSeconds: 15,
+                idleKeepaliveSeconds: 1,
+                idleWatchdogSeconds: 10,
+                reconnectBackoffOverride: new[] { TimeSpan.FromMilliseconds(100) });
+
+            bridge.Start();
+            await WaitUntilAsync(() => bridge.State == BridgeState.Connected, TimeSpan.FromSeconds(5));
+
+            // Sever TCP and wait past the 1s server resume_grace_seconds window.
+            tcpProxy.SeverAndBlock();
+            await Task.Delay(1600);
+
+            // Re-enable TCP; client sends resume=1 -> server returns 410 Gone without creating an orphan session!
+            tcpProxy.AllowConnections();
+            await WaitUntilAsync(() => bridge.State == BridgeState.Failed, TimeSpan.FromSeconds(5));
+
+            await WaitUntilAsync(async () =>
+            {
+                using var resp = await _http.GetAsync($"http://127.0.0.1:{shortGracePort}/healthz");
+                resp.EnsureSuccessStatusCode();
+                using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+                var active = doc.RootElement.GetProperty("active_sessions").GetInt32();
+                var totalCreated = doc.RootElement.GetProperty("total_created").GetUInt64();
+                return active == 0 && totalCreated == 1;
+            }, TimeSpan.FromSeconds(3));
+        }
+        finally
+        {
+            try
+            {
+                if (!shortProc.HasExited)
+                {
+                    shortProc.Kill(entireProcessTree: true);
+                    shortProc.WaitForExit(3000);
+                }
+            }
+            catch { }
+            try { File.Delete(tempCfg); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task UdpDeliveryFailure_DoesNotAdvanceLastAck_AndReplaysOnReconnect()
+    {
+        var route = new ResolvedRoute("hk.test", 22023, "hk", $"ws://127.0.0.1:{_relayPort}/ws-tunnel");
+        using var bridge = new LocalUdpWssBridge(
+            route: route,
+            relayToken: RelayToken,
+            resumeTimeoutSeconds: 10,
+            idleKeepaliveSeconds: 2,
+            idleWatchdogSeconds: 10,
+            reconnectBackoffOverride: new[] { TimeSpan.FromMilliseconds(80) });
+
+        var failOnce = 1;
+        var deliveredPayloads = new List<byte[]>();
+        var deliveredLock = new object();
+
+        bridge.SendToGameOverrideForTesting = (payload, _) =>
+        {
+            if (Interlocked.Exchange(ref failOnce, 0) == 1)
+                return ValueTask.FromResult(LocalUdpWssBridge.UdpDeliveryResult.Failed);
+
+            lock (deliveredLock)
+                deliveredPayloads.Add(payload.ToArray());
+            return ValueTask.FromResult(LocalUdpWssBridge.UdpDeliveryResult.Delivered);
+        };
+
+        bridge.Start();
+        await WaitUntilAsync(() => bridge.State == BridgeState.Connected, TimeSpan.FromSeconds(5));
+
+        using var fakeGame = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        await fakeGame.SendAsync(new byte[] { 0x08, 0x01, 0x02 }, 3, new IPEndPoint(IPAddress.Loopback, bridge.LocalPort));
+        var srvInit = await ReceiveWithTimeoutAsync(_fakeHkImpostor, TimeSpan.FromSeconds(3));
+
+        var expected = new byte[] { 0x01, 0x77, 0x88 };
+        await _fakeHkImpostor.SendAsync(expected, expected.Length, srvInit.RemoteEndPoint);
+
+        // First delivery fails -> client must reconnect without advancing last_ack and receive the replay!
+        await WaitUntilAsync(() =>
+        {
+            lock (deliveredLock)
+                return deliveredPayloads.Count == 1;
+        }, TimeSpan.FromSeconds(5));
+
+        Assert.Equal(expected, deliveredPayloads[0]);
+        Assert.True(bridge.GetStats().ReconnectCount >= 1);
+
+        bridge.Stop();
+        await WaitUntilAsync(async () => (await GetActiveSessionsAsync()) == 0, TimeSpan.FromSeconds(3));
+    }
+
+    [Fact]
+    public async Task IdleBridge_DisposeDirectly_SendsGracefulCloseAndReleasesSessionImmediately()
+    {
+        var route = new ResolvedRoute("hk.test", 22023, "hk", $"ws://127.0.0.1:{_relayPort}/ws-tunnel");
+        var bridge = new LocalUdpWssBridge(route, RelayToken);
+        bridge.Start();
+        await WaitUntilAsync(() => bridge.State == BridgeState.Connected, TimeSpan.FromSeconds(5));
+        Assert.Equal(1, await GetActiveSessionsAsync());
+
+        // Production plugin path calls Dispose() directly while send loop is idle.
+        bridge.Dispose();
+
+        await WaitUntilAsync(async () => (await GetActiveSessionsAsync()) == 0, TimeSpan.FromSeconds(3));
+    }
+
+    [Fact]
+    public async Task UdpDeliveryNoGameEndpoint_DoesNotSkipFrame_AndReplaysOnReconnect()
+    {
+        var route = new ResolvedRoute("hk.test", 22023, "hk", $"ws://127.0.0.1:{_relayPort}/ws-tunnel");
+        using var bridge = new LocalUdpWssBridge(
+            route: route,
+            relayToken: RelayToken,
+            resumeTimeoutSeconds: 10,
+            idleKeepaliveSeconds: 2,
+            idleWatchdogSeconds: 10,
+            reconnectBackoffOverride: new[] { TimeSpan.FromMilliseconds(80) });
+
+        var noEndpointOnce = 1;
+        var deliveredPayloads = new List<byte[]>();
+        var deliveredLock = new object();
+
+        bridge.SendToGameOverrideForTesting = (payload, _) =>
+        {
+            if (Interlocked.Exchange(ref noEndpointOnce, 0) == 1)
+                return ValueTask.FromResult(LocalUdpWssBridge.UdpDeliveryResult.NoGameEndpoint);
+
+            lock (deliveredLock)
+                deliveredPayloads.Add(payload.ToArray());
+            return ValueTask.FromResult(LocalUdpWssBridge.UdpDeliveryResult.Delivered);
+        };
+
+        bridge.Start();
+        await WaitUntilAsync(() => bridge.State == BridgeState.Connected, TimeSpan.FromSeconds(5));
+
+        using var fakeGame = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        await fakeGame.SendAsync(new byte[] { 0x08, 0x01, 0x02 }, 3, new IPEndPoint(IPAddress.Loopback, bridge.LocalPort));
+        var srvInit = await ReceiveWithTimeoutAsync(_fakeHkImpostor, TimeSpan.FromSeconds(3));
+
+        var expected = new byte[] { 0x01, 0x88, 0x99 };
+        await _fakeHkImpostor.SendAsync(expected, expected.Length, srvInit.RemoteEndPoint);
+
+        await WaitUntilAsync(() =>
+        {
+            lock (deliveredLock)
+                return deliveredPayloads.Count == 1;
+        }, TimeSpan.FromSeconds(5));
+
+        Assert.Equal(expected, deliveredPayloads[0]);
+        Assert.True(bridge.GetStats().ReconnectCount >= 1);
+
+        bridge.Dispose();
+        await WaitUntilAsync(async () => (await GetActiveSessionsAsync()) == 0, TimeSpan.FromSeconds(3));
+    }
+
+    [Fact]
+    public async Task OutboundReplayOverflowDuringDisconnect_FailsFastAndClosesServerSession()
+    {
+        using var tcpProxy = new FaultInjectingTcpProxy(_relayPort);
+        tcpProxy.Start();
+
+        var route = new ResolvedRoute("hk.test", 22023, "hk", $"ws://127.0.0.1:{tcpProxy.Port}/ws-tunnel");
+        using var bridge = new LocalUdpWssBridge(
+            route: route,
+            relayToken: RelayToken,
+            resumeTimeoutSeconds: 15,
+            idleKeepaliveSeconds: 2,
+            idleWatchdogSeconds: 10,
+            reconnectBackoffOverride: new[] { TimeSpan.FromMilliseconds(80) },
+            replayMaxFrames: 2);
+
+        bridge.Start();
+        await WaitUntilAsync(() => bridge.State == BridgeState.Connected, TimeSpan.FromSeconds(5));
+
+        using var fakeGame = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        var bridgeEp = new IPEndPoint(IPAddress.Loopback, bridge.LocalPort);
+        await fakeGame.SendAsync(new byte[] { 0x08, 0x10 }, 2, bridgeEp);
+        var init = await ReceiveWithTimeoutAsync(_fakeHkImpostor, TimeSpan.FromSeconds(3));
+        Assert.Equal(new byte[] { 0x08, 0x10 }, init.Buffer);
+
+        tcpProxy.SeverAndBlock();
+        await WaitUntilAsync(() => bridge.State == BridgeState.Reconnecting, TimeSpan.FromSeconds(3));
+
+        // Send 4 reliable packets while disconnected so early frames are evicted (replayMaxFrames=2).
+        for (byte i = 1; i <= 4; i++)
+            await fakeGame.SendAsync(new byte[] { 0x01, 0xE0, i }, 3, bridgeEp);
+        await Task.Delay(120);
+
+        tcpProxy.AllowConnections();
+        await WaitUntilAsync(() => bridge.State == BridgeState.Failed, TimeSpan.FromSeconds(5));
+        await WaitUntilAsync(async () => (await GetActiveSessionsAsync()) == 0, TimeSpan.FromSeconds(3));
+
+        var postGap = await TryReceiveAsync(_fakeHkImpostor, TimeSpan.FromMilliseconds(200));
+        Assert.Null(postGap);
+    }
+
+    [Fact]
+    public async Task InboundS2CSequenceGap_ReplaysMissingFrame_AndFailsFastOnPersistentGap()
+    {
+        // Case 1: Recoverable gap (conn 1 sends seq=1 then seq=3; conn 2 replays seq=2, 3).
+        using (var listener = new TcpListener(IPAddress.Loopback, 0))
+        {
+            listener.Start();
+            var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+            string? reconnectQuery = null;
+
+            var serverTask = Task.Run(async () =>
+            {
+                var (ws1, _) = await AcceptMinimalServerWebSocketAsync(listener, cts.Token);
+                using (ws1)
+                {
+                    await SendFrameAsync(ws1, new TunnelFrame { Type = FrameType.Welcome, Flags = 0, Ack = 0 }, cts.Token);
+                    await SendFrameAsync(ws1, new TunnelFrame { Type = FrameType.DataSequenced, Seq = 1, Ack = 0, Payload = new byte[] { 0x01, 0x01 } }, cts.Token);
+                    await SendFrameAsync(ws1, new TunnelFrame { Type = FrameType.DataSequenced, Seq = 3, Ack = 0, Payload = new byte[] { 0x01, 0x03 } }, cts.Token);
+                    await Task.Delay(300, cts.Token);
+                }
+
+                var (ws2, req2) = await AcceptMinimalServerWebSocketAsync(listener, cts.Token);
+                reconnectQuery = req2;
+                using (ws2)
+                {
+                    await SendFrameAsync(ws2, new TunnelFrame { Type = FrameType.Welcome, Flags = TunnelProtocol.WelcomeFlagResumed, Ack = 0 }, cts.Token);
+                    await SendFrameAsync(ws2, new TunnelFrame { Type = FrameType.DataSequenced, Seq = 2, Ack = 0, Payload = new byte[] { 0x01, 0x02 } }, cts.Token);
+                    await SendFrameAsync(ws2, new TunnelFrame { Type = FrameType.DataSequenced, Seq = 3, Ack = 0, Payload = new byte[] { 0x01, 0x03 } }, cts.Token);
+                    await Task.Delay(500, cts.Token);
+                }
+            }, cts.Token);
+
+            var route = new ResolvedRoute("fake.test", 22023, "default", $"ws://127.0.0.1:{port}/ws-tunnel");
+            using var bridge = new LocalUdpWssBridge(
+                route: route,
+                reconnectBackoffOverride: new[] { TimeSpan.FromMilliseconds(50) });
+
+            var delivered = new List<byte[]>();
+            var delLock = new object();
+            bridge.SendToGameOverrideForTesting = (payload, _) =>
+            {
+                lock (delLock)
+                    delivered.Add(payload.ToArray());
+                return ValueTask.FromResult(LocalUdpWssBridge.UdpDeliveryResult.Delivered);
+            };
+
+            bridge.Start();
+            await WaitUntilAsync(() =>
+            {
+                lock (delLock)
+                    return delivered.Count == 3;
+            }, TimeSpan.FromSeconds(5));
+
+            Assert.Contains("last_ack=1", reconnectQuery);
+            Assert.Contains("resume=1", reconnectQuery);
+            Assert.Equal(new byte[] { 0x01, 0x01 }, delivered[0]);
+            Assert.Equal(new byte[] { 0x01, 0x02 }, delivered[1]);
+            Assert.Equal(new byte[] { 0x01, 0x03 }, delivered[2]);
+
+            bridge.Dispose();
+            await serverTask;
+        }
+
+        // Case 2: Persistent gap (every connection sends seq=3 after seq=1) -> must fail fast.
+        using (var listener = new TcpListener(IPAddress.Loopback, 0))
+        {
+            listener.Start();
+            var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+            var connections = 0;
+
+            var serverTask = Task.Run(async () =>
+            {
+                while (!cts.IsCancellationRequested && connections < 3)
+                {
+                    WebSocket ws;
+                    try
+                    {
+                        (ws, _) = await AcceptMinimalServerWebSocketAsync(listener, cts.Token);
+                    }
+                    catch
+                    {
+                        break;
+                    }
+                    var idx = Interlocked.Increment(ref connections);
+                    using (ws)
+                    {
+                        var flags = idx == 1 ? (byte)0 : TunnelProtocol.WelcomeFlagResumed;
+                        await SendFrameAsync(ws, new TunnelFrame { Type = FrameType.Welcome, Flags = flags, Ack = 0 }, cts.Token);
+                        if (idx == 1)
+                            await SendFrameAsync(ws, new TunnelFrame { Type = FrameType.DataSequenced, Seq = 1, Ack = 0, Payload = new byte[] { 0x01, 0x01 } }, cts.Token);
+                        await SendFrameAsync(ws, new TunnelFrame { Type = FrameType.DataSequenced, Seq = 3, Ack = 0, Payload = new byte[] { 0x01, 0x03 } }, cts.Token);
+                        await Task.Delay(250, cts.Token);
+                    }
+                }
+            }, cts.Token);
+
+            var route = new ResolvedRoute("fake.test", 22023, "default", $"ws://127.0.0.1:{port}/ws-tunnel");
+            using var bridge = new LocalUdpWssBridge(
+                route: route,
+                reconnectBackoffOverride: new[] { TimeSpan.FromMilliseconds(50) });
+            bridge.SendToGameOverrideForTesting = (_, _) => ValueTask.FromResult(LocalUdpWssBridge.UdpDeliveryResult.Delivered);
+
+            bridge.Start();
+            await WaitUntilAsync(() => bridge.State == BridgeState.Failed, TimeSpan.FromSeconds(5));
+            Assert.Equal(2, Volatile.Read(ref connections));
+
+            cts.Cancel();
+            listener.Stop();
+            try { await serverTask; } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task ShortLivedWelcomeOscillation_EscalatesBackoffAndHitsResumeTimeout()
+    {
+        // Case A: server sends WELCOME then immediately closes WS on every attempt.
+        using (var listener = new TcpListener(IPAddress.Loopback, 0))
+        {
+            listener.Start();
+            var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(6));
+            var connections = 0;
+
+            var serverTask = Task.Run(async () =>
+            {
+                while (!cts.IsCancellationRequested)
+                {
+                    WebSocket ws;
+                    try
+                    {
+                        (ws, _) = await AcceptMinimalServerWebSocketAsync(listener, cts.Token);
+                    }
+                    catch
+                    {
+                        break;
+                    }
+                    var idx = Interlocked.Increment(ref connections);
+                    using (ws)
+                    {
+                        var flags = idx == 1 ? (byte)0 : TunnelProtocol.WelcomeFlagResumed;
+                        await SendFrameAsync(ws, new TunnelFrame { Type = FrameType.Welcome, Flags = flags, Ack = 0 }, cts.Token);
+                        try
+                        {
+                            await ws.CloseOutputAsync(WebSocketCloseStatus.InternalServerError, "flap", cts.Token);
+                        }
+                        catch { }
+                    }
+                }
+            }, cts.Token);
+
+            var route = new ResolvedRoute("flap.test", 22023, "default", $"ws://127.0.0.1:{port}/ws-tunnel");
+            using var bridge = new LocalUdpWssBridge(
+                route: route,
+                resumeTimeoutSeconds: 1,
+                reconnectBackoffOverride: new[]
+                {
+                    TimeSpan.FromMilliseconds(50),
+                    TimeSpan.FromMilliseconds(120),
+                    TimeSpan.FromMilliseconds(250),
+                });
+
+            bridge.Start();
+            await WaitUntilAsync(() => bridge.State == BridgeState.Failed, TimeSpan.FromSeconds(4));
+            var totalConns = Volatile.Read(ref connections);
+            Assert.InRange(totalConns, 2, 10);
+
+            cts.Cancel();
+            listener.Stop();
+            try { await serverTask; } catch { }
+        }
+
+        // Case B: server sends WELCOME + seq=1, but local UDP delivery fails on every attempt.
+        using (var listener = new TcpListener(IPAddress.Loopback, 0))
+        {
+            listener.Start();
+            var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(6));
+            var connections = 0;
+
+            var serverTask = Task.Run(async () =>
+            {
+                while (!cts.IsCancellationRequested)
+                {
+                    WebSocket ws;
+                    try
+                    {
+                        (ws, _) = await AcceptMinimalServerWebSocketAsync(listener, cts.Token);
+                    }
+                    catch
+                    {
+                        break;
+                    }
+                    var idx = Interlocked.Increment(ref connections);
+                    using (ws)
+                    {
+                        var flags = idx == 1 ? (byte)0 : TunnelProtocol.WelcomeFlagResumed;
+                        await SendFrameAsync(ws, new TunnelFrame { Type = FrameType.Welcome, Flags = flags, Ack = 0 }, cts.Token);
+                        await SendFrameAsync(ws, new TunnelFrame { Type = FrameType.DataSequenced, Seq = 1, Ack = 0, Payload = new byte[] { 0x01, 0xAA } }, cts.Token);
+                        await Task.Delay(250, cts.Token);
+                    }
+                }
+            }, cts.Token);
+
+            var route = new ResolvedRoute("flap-udp.test", 22023, "default", $"ws://127.0.0.1:{port}/ws-tunnel");
+            using var bridge = new LocalUdpWssBridge(
+                route: route,
+                resumeTimeoutSeconds: 1,
+                reconnectBackoffOverride: new[]
+                {
+                    TimeSpan.FromMilliseconds(50),
+                    TimeSpan.FromMilliseconds(120),
+                    TimeSpan.FromMilliseconds(250),
+                });
+            bridge.SendToGameOverrideForTesting = (_, _) => ValueTask.FromResult(LocalUdpWssBridge.UdpDeliveryResult.Failed);
+
+            bridge.Start();
+            await WaitUntilAsync(() => bridge.State == BridgeState.Failed, TimeSpan.FromSeconds(4));
+            var totalConns = Volatile.Read(ref connections);
+            Assert.InRange(totalConns, 2, 10);
+
+            cts.Cancel();
+            listener.Stop();
+            try { await serverTask; } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task LegacyServerWelcomeFlags0OnReconnect_FailsFastAndSendsClose()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(6));
+        TunnelFrame? receivedClose = null;
+
+        var serverTask = Task.Run(async () =>
+        {
+            var (ws1, _) = await AcceptMinimalServerWebSocketAsync(listener, cts.Token);
+            using (ws1)
+            {
+                await SendFrameAsync(ws1, new TunnelFrame { Type = FrameType.Welcome, Flags = 0, Ack = 0 }, cts.Token);
+                await SendFrameAsync(ws1, new TunnelFrame { Type = FrameType.DataSequenced, Seq = 1, Ack = 0, Payload = new byte[] { 0x01, 0x11 } }, cts.Token);
+                await Task.Delay(120, cts.Token);
+            }
+
+            // Legacy server ignores resume=1 and sends WELCOME(flags=0) again.
+            var (ws2, _) = await AcceptMinimalServerWebSocketAsync(listener, cts.Token);
+            using (ws2)
+            {
+                await SendFrameAsync(ws2, new TunnelFrame { Type = FrameType.Welcome, Flags = 0, Ack = 0 }, cts.Token);
+                var buf = new byte[TunnelProtocol.MaxWsFrameSize];
+                var res = await ws2.ReceiveAsync(buf, cts.Token);
+                if (res.MessageType == WebSocketMessageType.Binary && res.Count > 0)
+                    receivedClose = TunnelProtocol.Decode(buf.AsSpan(0, res.Count));
+            }
+        }, cts.Token);
+
+        var route = new ResolvedRoute("legacy.test", 22023, "default", $"ws://127.0.0.1:{port}/ws-tunnel");
+        using var bridge = new LocalUdpWssBridge(
+            route: route,
+            reconnectBackoffOverride: new[] { TimeSpan.FromMilliseconds(50) });
+        bridge.SendToGameOverrideForTesting = (_, _) => ValueTask.FromResult(LocalUdpWssBridge.UdpDeliveryResult.Delivered);
+
+        bridge.Start();
+        await WaitUntilAsync(() => bridge.State == BridgeState.Failed, TimeSpan.FromSeconds(5));
+        await serverTask;
+
+        Assert.NotNull(receivedClose);
+        Assert.Equal(FrameType.Close, receivedClose!.Value.Type);
+        Assert.Equal(TunnelProtocol.CloseReasonNormal, receivedClose.Value.Reason);
+    }
+
+    [Fact]
+    public async Task RemoteCloseFrames_FirstFrameAndMidSession_TransitionStateCorrectly()
+    {
+        foreach (var reason in new[] { TunnelProtocol.CloseReasonResumeIncomplete, TunnelProtocol.CloseReasonSessionMismatch })
+        {
+            using var listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+
+            var serverTask = Task.Run(async () =>
+            {
+                var (ws, _) = await AcceptMinimalServerWebSocketAsync(listener, cts.Token);
+                using (ws)
+                {
+                    await SendFrameAsync(ws, new TunnelFrame
+                    {
+                        Type = FrameType.Close,
+                        Reason = reason,
+                        Payload = Encoding.UTF8.GetBytes("rejected"),
+                    }, cts.Token);
+                    await Task.Delay(200, cts.Token);
+                }
+            }, cts.Token);
+
+            var route = new ResolvedRoute("close-first.test", 22023, "default", $"ws://127.0.0.1:{port}/ws-tunnel");
+            using var bridge = new LocalUdpWssBridge(route);
+            bridge.Start();
+            await WaitUntilAsync(() => bridge.State == BridgeState.Failed, TimeSpan.FromSeconds(4));
+            await serverTask;
+        }
+
+        // Mid-session remote CLOSE(reason=0) must transition to Stopped (not stay Connected).
+        using (var listener = new TcpListener(IPAddress.Loopback, 0))
+        {
+            listener.Start();
+            var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+
+            var serverTask = Task.Run(async () =>
+            {
+                var (ws, _) = await AcceptMinimalServerWebSocketAsync(listener, cts.Token);
+                using (ws)
+                {
+                    await SendFrameAsync(ws, new TunnelFrame { Type = FrameType.Welcome, Flags = 0, Ack = 0 }, cts.Token);
+                    await Task.Delay(120, cts.Token);
+                    await SendFrameAsync(ws, new TunnelFrame { Type = FrameType.Close, Reason = TunnelProtocol.CloseReasonNormal }, cts.Token);
+                    await Task.Delay(200, cts.Token);
+                }
+            }, cts.Token);
+
+            var route = new ResolvedRoute("close-mid.test", 22023, "default", $"ws://127.0.0.1:{port}/ws-tunnel");
+            using var bridge = new LocalUdpWssBridge(route);
+            bridge.Start();
+            await WaitUntilAsync(() => bridge.State == BridgeState.Connected, TimeSpan.FromSeconds(4));
+            await WaitUntilAsync(() => bridge.State == BridgeState.Stopped, TimeSpan.FromSeconds(4));
+            await serverTask;
+        }
+    }
+
+    private static async Task<(WebSocket Ws, string RequestPath)> AcceptMinimalServerWebSocketAsync(TcpListener listener, CancellationToken ct)
+    {
+        var tcp = await listener.AcceptTcpClientAsync(ct);
+        tcp.NoDelay = true;
+        var stream = tcp.GetStream();
+        var headerBuf = new byte[4096];
+        var total = 0;
+        while (total < headerBuf.Length)
+        {
+            var n = await stream.ReadAsync(headerBuf.AsMemory(total, headerBuf.Length - total), ct);
+            if (n <= 0)
+                throw new IOException("EOF reading WebSocket upgrade request.");
+            total += n;
+            var text = Encoding.ASCII.GetString(headerBuf, 0, total);
+            var endIdx = text.IndexOf("\r\n\r\n", StringComparison.Ordinal);
+            if (endIdx < 0)
+                continue;
+
+            var lines = text[..endIdx].Split("\r\n", StringSplitOptions.RemoveEmptyEntries);
+            var requestLineParts = lines[0].Split(' ');
+            var requestPath = requestLineParts.Length >= 2 ? requestLineParts[1] : "/";
+            string? wsKey = null;
+            foreach (var line in lines.Skip(1))
+            {
+                if (line.StartsWith("Sec-WebSocket-Key:", StringComparison.OrdinalIgnoreCase))
+                    wsKey = line["Sec-WebSocket-Key:".Length..].Trim();
+            }
+            if (string.IsNullOrEmpty(wsKey))
+                throw new InvalidDataException("Missing Sec-WebSocket-Key.");
+
+            var acceptBytes = SHA1.HashData(Encoding.ASCII.GetBytes(wsKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"));
+            var accept = Convert.ToBase64String(acceptBytes);
+            var response =
+                "HTTP/1.1 101 Switching Protocols\r\n" +
+                "Upgrade: websocket\r\n" +
+                "Connection: Upgrade\r\n" +
+                $"Sec-WebSocket-Accept: {accept}\r\n\r\n";
+            var respBytes = Encoding.ASCII.GetBytes(response);
+            await stream.WriteAsync(respBytes, ct);
+            var ws = WebSocket.CreateFromStream(stream, isServer: true, subProtocol: null, keepAliveInterval: TimeSpan.FromSeconds(5));
+            return (ws, requestPath);
+        }
+        throw new InvalidDataException("WebSocket upgrade header too large.");
+    }
+
+    private static Task SendFrameAsync(WebSocket ws, TunnelFrame frame, CancellationToken ct)
+    {
+        var encoded = TunnelProtocol.Encode(frame);
+        return ws.SendAsync(encoded, WebSocketMessageType.Binary, endOfMessage: true, ct);
     }
 
     private string GetRelayLogs()

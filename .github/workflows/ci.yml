@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  server-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+          cache-dependency-path: server/go.sum
+
+      - name: Run Go tests with race detector
+        working-directory: server
+        run: go test -race -v -count=1 ./...
+
+      - name: Build Go relay
+        working-directory: server
+        run: go build -o bin/auproxy-relay ./cmd/auproxy-relay
+
+  client-and-e2e-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+          cache-dependency-path: server/go.sum
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            6.0.x
+            8.0.x
+
+      - name: Build Go relay binary for E2E tests
+        working-directory: server
+        run: go build -o bin/auproxy-relay.exe ./cmd/auproxy-relay
+
+      - name: Build BepInEx plugin (NuGet fallback mode)
+        run: dotnet build client/AUProxy.Plugin/AUProxy.Plugin.csproj -c Release
+
+      - name: Run .NET unit and cross-language E2E tests
+        run: dotnet test client/AUProxy.Tests/AUProxy.Tests.csproj -c Release --verbosity normal

@@ -19,4 +19,5 @@ public readonly record struct BridgeStats(
     long ReceivedSequenced,
     long ReceivedUnreliable,
     int ReconnectCount,
-    int BufferedReplayFrames);
+    int BufferedReplayFrames,
+    long EvictedReplayFrames = 0);

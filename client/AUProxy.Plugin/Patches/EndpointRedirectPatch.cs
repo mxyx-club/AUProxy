@@ -18,6 +18,13 @@ internal static class EndpointRedirectPatch
             var originalPort = port;
             var originalDtls = dtls;
 
+            if (!AUProxyPlugin.ProxyEnabled.Value && !AUProxyPlugin.PromptOnUdpTimeout.Value)
+            {
+                ProxySessionManager.RecordAttempt(originalAddr, originalPort, originalDtls, null);
+                ProxySessionManager.StopActive("proxy disabled");
+                return;
+            }
+
             var regionHint = GetCurrentRegionHostHint();
             var model = ProxySessionManager.ConfigModel;
             var matched = model.ResolveRoute(originalAddr, originalPort, regionHint);

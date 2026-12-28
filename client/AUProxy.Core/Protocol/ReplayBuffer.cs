@@ -1,3 +1,5 @@
+using System.Buffers;
+
 namespace AUProxy.Core.Protocol;
 
 public readonly struct ReplayItem
@@ -13,28 +15,33 @@ public readonly struct ReplayItem
 }
 
 /// <summary>
-/// Bounded thread-safe replay buffer for outbound sequenced UDP datagrams.
+/// Bounded thread-safe circular ring buffer for outbound sequenced UDP datagrams.
+/// Payloads are immutable owned byte[] arrays so readers may safely iterate snapshots
+/// while Acknowledge concurrently advances the ring head.
 /// </summary>
 public sealed class ReplayBuffer
 {
     private readonly object _lock = new();
     private readonly int _maxFrames;
     private readonly int _maxBytes;
-    private readonly List<ReplayItem> _items;
+    private readonly ReplayItem[] _ring;
+    private int _head;
+    private int _count;
     private uint _nextSeq = 1;
     private int _curBytes;
     private long _evictedCount;
+    private uint _maxEvictedSeq;
 
     public ReplayBuffer(int maxFrames = 512, int maxBytes = 512 * 1024)
     {
         _maxFrames = maxFrames > 0 ? maxFrames : 512;
         _maxBytes = maxBytes > 0 ? maxBytes : 512 * 1024;
-        _items = new List<ReplayItem>(Math.Min(_maxFrames, 64));
+        _ring = new ReplayItem[_maxFrames];
     }
 
     public int Count
     {
-        get { lock (_lock) return _items.Count; }
+        get { lock (_lock) return _count; }
     }
 
     public long EvictedCount
@@ -47,6 +54,16 @@ public sealed class ReplayBuffer
         get { lock (_lock) return _nextSeq == 1 ? 0 : _nextSeq - 1; }
     }
 
+    public uint MaxEvictedSeq
+    {
+        get { lock (_lock) return _maxEvictedSeq; }
+    }
+
+    public bool HasEvictedAfter(uint seq)
+    {
+        lock (_lock) return _maxEvictedSeq > seq;
+    }
+
     public uint Push(ReadOnlySpan<byte> payload)
     {
         var copy = payload.ToArray();
@@ -56,14 +73,19 @@ public sealed class ReplayBuffer
             if (_nextSeq == 0)
                 _nextSeq = 1;
 
-            _items.Add(new ReplayItem(seq, copy));
+            if (_count >= _maxFrames)
+            {
+                EvictHeadLocked();
+            }
+
+            var tail = (_head + _count) % _ring.Length;
+            _ring[tail] = new ReplayItem(seq, copy);
+            _count++;
             _curBytes += copy.Length;
 
-            while (_items.Count > 1 && (_items.Count > _maxFrames || _curBytes > _maxBytes))
+            while (_count > 1 && _curBytes > _maxBytes)
             {
-                _curBytes -= _items[0].Payload.Length;
-                _items.RemoveAt(0);
-                _evictedCount++;
+                EvictHeadLocked();
             }
 
             return seq;
@@ -73,68 +95,200 @@ public sealed class ReplayBuffer
     public int Acknowledge(uint ackSeq)
     {
         lock (_lock)
+            return AcknowledgeLocked(ackSeq);
+    }
+
+    /// <summary>
+    /// Atomically checks whether any frame with Seq &gt; ackSeq has been evicted.
+    /// Returns false (leaving the buffer untouched) if an unacknowledged gap exists;
+    /// otherwise prunes frames with Seq &lt;= ackSeq and returns true.
+    /// </summary>
+    public bool TryAcknowledge(uint ackSeq, out uint maxEvictedSeq)
+    {
+        lock (_lock)
         {
-            var cut = 0;
-            while (cut < _items.Count && _items[cut].Seq <= ackSeq)
+            if (_maxEvictedSeq > ackSeq)
             {
-                _curBytes -= _items[cut].Payload.Length;
-                cut++;
+                maxEvictedSeq = _maxEvictedSeq;
+                return false;
             }
-            if (cut > 0)
-                _items.RemoveRange(0, cut);
-            return cut;
+            AcknowledgeLocked(ackSeq);
+            maxEvictedSeq = _maxEvictedSeq;
+            return true;
         }
+    }
+
+    private int AcknowledgeLocked(uint ackSeq)
+    {
+        var cut = 0;
+        while (_count > 0 && _ring[_head].Seq <= ackSeq)
+        {
+            _curBytes -= _ring[_head].Payload.Length;
+            _ring[_head] = default;
+            _head = (_head + 1) % _ring.Length;
+            _count--;
+            cut++;
+        }
+        return cut;
+    }
+
+    public int GetFramesAfter(uint lastAck, List<ReplayItem> destination)
+    {
+        destination.Clear();
+        lock (_lock)
+            return GetFramesAfterLocked(lastAck, destination);
+    }
+
+    /// <summary>
+    /// Atomically checks for unacknowledged eviction beyond cursor and snapshots
+    /// all buffered frames with Seq &gt; cursor into destination.
+    /// </summary>
+    public bool TryGetFramesAfter(uint cursor, List<ReplayItem> destination, out int count, out uint maxEvictedSeq)
+    {
+        destination.Clear();
+        lock (_lock)
+        {
+            if (_maxEvictedSeq > cursor)
+            {
+                count = 0;
+                maxEvictedSeq = _maxEvictedSeq;
+                return false;
+            }
+            count = GetFramesAfterLocked(cursor, destination);
+            maxEvictedSeq = _maxEvictedSeq;
+            return true;
+        }
+    }
+
+    private int GetFramesAfterLocked(uint lastAck, List<ReplayItem> destination)
+    {
+        if (_count == 0)
+            return 0;
+
+        var newestIdx = (_head + _count - 1) % _ring.Length;
+        var newestSeq = _ring[newestIdx].Seq;
+        if (newestSeq <= lastAck)
+            return 0;
+
+        var headSeq = _ring[_head].Seq;
+        int start;
+        if (headSeq > lastAck)
+        {
+            start = 0;
+        }
+        else if (headSeq <= newestSeq)
+        {
+            var diff = (long)(lastAck - headSeq) + 1;
+            if (diff >= 0 && diff < _count &&
+                _ring[(_head + (int)diff) % _ring.Length].Seq > lastAck &&
+                (diff == 0 || _ring[(_head + (int)diff - 1) % _ring.Length].Seq <= lastAck))
+            {
+                start = (int)diff;
+            }
+            else
+            {
+                start = LinearSearchStartLocked(lastAck);
+            }
+        }
+        else
+        {
+            start = LinearSearchStartLocked(lastAck);
+        }
+
+        var added = _count - start;
+        if (added <= 0)
+            return 0;
+
+        var idx = (_head + start) % _ring.Length;
+        for (var i = 0; i < added; i++)
+        {
+            destination.Add(_ring[idx]);
+            idx++;
+            if (idx == _ring.Length)
+                idx = 0;
+        }
+        return added;
     }
 
     public List<ReplayItem> GetFramesAfter(uint lastAck)
     {
-        lock (_lock)
-        {
-            var start = 0;
-            while (start < _items.Count && _items[start].Seq <= lastAck)
-                start++;
-
-            if (start >= _items.Count)
-                return new List<ReplayItem>(0);
-
-            var result = new List<ReplayItem>(_items.Count - start);
-            for (var i = start; i < _items.Count; i++)
-                result.Add(_items[i]);
-            return result;
-        }
+        var result = new List<ReplayItem>();
+        GetFramesAfter(lastAck, result);
+        return result;
     }
 
     public void Clear()
     {
         lock (_lock)
         {
-            _items.Clear();
+            var idx = _head;
+            for (var i = 0; i < _count; i++)
+            {
+                _ring[idx] = default;
+                idx++;
+                if (idx == _ring.Length)
+                    idx = 0;
+            }
+            _head = 0;
+            _count = 0;
             _curBytes = 0;
             _nextSeq = 1;
+            _maxEvictedSeq = 0;
         }
+    }
+
+    private void EvictHeadLocked()
+    {
+        var evictedSeq = _ring[_head].Seq;
+        if (evictedSeq > _maxEvictedSeq)
+            _maxEvictedSeq = evictedSeq;
+        _curBytes -= _ring[_head].Payload.Length;
+        _ring[_head] = default;
+        _head = (_head + 1) % _ring.Length;
+        _count--;
+        _evictedCount++;
+    }
+
+    private int LinearSearchStartLocked(uint lastAck)
+    {
+        var idx = _head;
+        for (var i = 0; i < _count; i++)
+        {
+            if (_ring[idx].Seq > lastAck)
+                return i;
+            idx++;
+            if (idx == _ring.Length)
+                idx = 0;
+        }
+        return _count;
     }
 }
 
 /// <summary>
-/// Bounded FIFO queue for Hazel 0x00 unreliable datagrams.
+/// Bounded FIFO circular ring queue for Hazel 0x00 unreliable datagrams.
 /// Evicts oldest items when full so the newest movement/state is preserved.
+/// Supports pooled buffers for zero-allocation hot-path forwarding.
 /// </summary>
 public sealed class DroppableUnreliableQueue
 {
+    private readonly record struct QueueSlot(byte[] Buffer, int Length, bool Pooled);
+
     private readonly object _lock = new();
     private readonly int _maxSize;
-    private readonly Queue<byte[]> _queue;
+    private readonly QueueSlot[] _ring;
+    private int _head;
+    private int _count;
     private long _droppedCount;
 
     public DroppableUnreliableQueue(int maxSize = 16)
     {
         _maxSize = maxSize > 0 ? maxSize : 16;
-        _queue = new Queue<byte[]>(_maxSize);
+        _ring = new QueueSlot[_maxSize];
     }
 
     public int Count
     {
-        get { lock (_lock) return _queue.Count; }
+        get { lock (_lock) return _count; }
     }
 
     public long DroppedCount
@@ -145,43 +299,152 @@ public sealed class DroppableUnreliableQueue
     public bool Enqueue(ReadOnlySpan<byte> payload)
     {
         var copy = payload.ToArray();
+        QueueSlot evictedSlot = default;
+        var evicted = false;
+
         lock (_lock)
         {
-            var evicted = false;
-            if (_queue.Count >= _maxSize)
+            if (_count >= _maxSize)
             {
-                _queue.Dequeue();
+                evictedSlot = _ring[_head];
+                _ring[_head] = default;
+                _head = (_head + 1) % _ring.Length;
+                _count--;
                 _droppedCount++;
                 evicted = true;
             }
-            _queue.Enqueue(copy);
-            return evicted;
+
+            var tail = (_head + _count) % _ring.Length;
+            _ring[tail] = new QueueSlot(copy, copy.Length, Pooled: false);
+            _count++;
         }
+
+        if (evicted && evictedSlot.Pooled)
+            ArrayPool<byte>.Shared.Return(evictedSlot.Buffer);
+
+        return evicted;
+    }
+
+    public bool EnqueuePooled(ReadOnlySpan<byte> payload)
+    {
+        var buf = ArrayPool<byte>.Shared.Rent(payload.Length);
+        payload.CopyTo(buf);
+
+        QueueSlot evictedSlot = default;
+        var evicted = false;
+
+        lock (_lock)
+        {
+            if (_count >= _maxSize)
+            {
+                evictedSlot = _ring[_head];
+                _ring[_head] = default;
+                _head = (_head + 1) % _ring.Length;
+                _count--;
+                _droppedCount++;
+                evicted = true;
+            }
+
+            var tail = (_head + _count) % _ring.Length;
+            _ring[tail] = new QueueSlot(buf, payload.Length, Pooled: true);
+            _count++;
+        }
+
+        if (evicted && evictedSlot.Pooled)
+            ArrayPool<byte>.Shared.Return(evictedSlot.Buffer);
+
+        return evicted;
     }
 
     public bool TryDequeue(out byte[]? payload)
     {
+        QueueSlot slot;
         lock (_lock)
         {
-            if (_queue.Count == 0)
+            if (_count == 0)
             {
                 payload = null;
                 return false;
             }
-            payload = _queue.Dequeue();
+            slot = _ring[_head];
+            _ring[_head] = default;
+            _head = (_head + 1) % _ring.Length;
+            _count--;
+        }
+
+        if (!slot.Pooled)
+        {
+            payload = slot.Buffer;
             return true;
         }
+
+        var copy = new byte[slot.Length];
+        Buffer.BlockCopy(slot.Buffer, 0, copy, 0, slot.Length);
+        ArrayPool<byte>.Shared.Return(slot.Buffer);
+        payload = copy;
+        return true;
+    }
+
+    public bool TryDequeuePooled(out byte[]? buffer, out int length, out bool pooled)
+    {
+        QueueSlot slot;
+        lock (_lock)
+        {
+            if (_count == 0)
+            {
+                buffer = null;
+                length = 0;
+                pooled = false;
+                return false;
+            }
+            slot = _ring[_head];
+            _ring[_head] = default;
+            _head = (_head + 1) % _ring.Length;
+            _count--;
+        }
+
+        buffer = slot.Buffer;
+        length = slot.Length;
+        pooled = slot.Pooled;
+        return true;
     }
 
     public int Clear()
     {
+        int n;
+        List<byte[]>? pooledToReturn = null;
+
         lock (_lock)
         {
-            var n = _queue.Count;
-            if (n == 0) return 0;
-            _queue.Clear();
+            n = _count;
+            if (n == 0)
+                return 0;
+
+            var idx = _head;
+            for (var i = 0; i < _count; i++)
+            {
+                var slot = _ring[idx];
+                if (slot.Pooled)
+                {
+                    pooledToReturn ??= new List<byte[]>(_count);
+                    pooledToReturn.Add(slot.Buffer);
+                }
+                _ring[idx] = default;
+                idx++;
+                if (idx == _ring.Length)
+                    idx = 0;
+            }
+            _head = 0;
+            _count = 0;
             _droppedCount += n;
-            return n;
         }
+
+        if (pooledToReturn != null)
+        {
+            foreach (var buf in pooledToReturn)
+                ArrayPool<byte>.Shared.Return(buf);
+        }
+
+        return n;
     }
 }

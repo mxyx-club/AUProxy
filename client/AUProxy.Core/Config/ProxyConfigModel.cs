@@ -12,10 +12,15 @@ namespace AUProxy.Core.Config;
 public sealed class ProxyConfigModel
 {
     private static readonly TimeSpan DnsCacheTtl = TimeSpan.FromSeconds(60);
+    private static readonly TimeSpan DnsFailureRetryTtl = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan DnsLookupTimeout = TimeSpan.FromMilliseconds(1500);
+
+    internal Func<DateTime> UtcNowProvider { get; set; } = static () => DateTime.UtcNow;
 
     private readonly List<ProxyRouteRule> _rules;
     private readonly ConcurrentDictionary<string, (DateTime ExpiresUtc, IPAddress[] Addresses)> _dnsCache =
+        new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, byte> _dnsInFlight =
         new(StringComparer.OrdinalIgnoreCase);
 
     public string WssUrl { get; }
@@ -49,11 +54,27 @@ public sealed class ProxyConfigModel
         ParseTargetServers(targetServersRaw, DefaultNode, _rules);
     }
 
+    /// <summary>
+    /// Asynchronously pre-warms DNS entries for all domain-based route rules so main-thread
+    /// ResolveRoute calls never block on DNS resolution.
+    /// </summary>
+    public void PrewarmDnsCache(Func<string, IPAddress[]?>? dnsResolver = null)
+    {
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var rule in _rules)
+        {
+            if (IPAddress.TryParse(rule.Host, out _) || !seen.Add(rule.Host))
+                continue;
+            TriggerBackgroundDnsRefresh(rule.Host, dnsResolver);
+        }
+    }
+
     public ResolvedRoute? ResolveRoute(
         string? targetAddress,
         ushort targetPort,
         string? regionHostHint = null,
-        Func<string, IPAddress[]?>? dnsResolver = null)
+        Func<string, IPAddress[]?>? dnsResolver = null,
+        bool? allowSyncDns = null)
     {
         var normalizedTarget = NormalizeHost(targetAddress);
         if (string.IsNullOrEmpty(normalizedTarget))
@@ -74,27 +95,38 @@ public sealed class ProxyConfigModel
         {
             var normalizedHint = NormalizeHost(regionHostHint);
             if (!string.IsNullOrEmpty(normalizedHint) && !IsLoopbackHost(normalizedHint))
-                matched = FindMatchingRule(normalizedHint, null);
+                matched = FindMatchingRule(normalizedHint, targetPort);
         }
 
         // 3. Cached DNS resolution for domain rules when targetAddress is an IP address.
+        // In production (dnsResolver == null, allowSyncDns == null), this is strictly cache-only
+        // with background single-flight refresh so Unity's main thread never stalls.
+        // Prefer port-specific matches over host-only matches, consistent with FindMatchingRule.
         if (matched == null && IPAddress.TryParse(normalizedTarget, out var targetIp))
         {
-            var resolver = dnsResolver ?? ResolveHostAddressesWithTimeout;
+            var useSyncDns = allowSyncDns ?? (dnsResolver != null);
+            ProxyRouteRule? hostOnlyMatch = null;
             foreach (var rule in _rules)
             {
                 if (rule.Port.HasValue && rule.Port.Value != targetPort)
                     continue;
                 if (IPAddress.TryParse(rule.Host, out _))
                     continue;
+                if (!rule.Port.HasValue && hostOnlyMatch != null)
+                    continue;
 
-                var resolvedIps = GetCachedAddresses(rule.Host, resolver);
+                var resolvedIps = GetCachedAddresses(rule.Host, dnsResolver, useSyncDns);
                 if (resolvedIps != null && resolvedIps.Any(ip => ip.Equals(targetIp)))
                 {
-                    matched = rule;
-                    break;
+                    if (rule.Port.HasValue)
+                    {
+                        matched = rule;
+                        break;
+                    }
+                    hostOnlyMatch = rule;
                 }
             }
+            matched ??= hostOnlyMatch;
         }
 
         if (matched == null)
@@ -107,7 +139,7 @@ public sealed class ProxyConfigModel
         return new ResolvedRoute(normalizedTarget, targetPort, matched.Node, finalWssUrl);
     }
 
-    public static Uri BuildTunnelUri(ResolvedRoute route, string sessionId, uint lastAck)
+    public static Uri BuildTunnelUri(ResolvedRoute route, string sessionId, uint lastAck, bool resume = false)
     {
         var builder = new UriBuilder(route.WssUrl);
         var queryParts = new List<string>();
@@ -122,7 +154,8 @@ public sealed class ProxyConfigModel
                 var key = eq >= 0 ? part[..eq] : part;
                 if (key.Equals("node", StringComparison.OrdinalIgnoreCase) ||
                     key.Equals("sid", StringComparison.OrdinalIgnoreCase) ||
-                    key.Equals("last_ack", StringComparison.OrdinalIgnoreCase))
+                    key.Equals("last_ack", StringComparison.OrdinalIgnoreCase) ||
+                    key.Equals("resume", StringComparison.OrdinalIgnoreCase))
                 {
                     continue;
                 }
@@ -133,6 +166,8 @@ public sealed class ProxyConfigModel
         queryParts.Add($"node={Uri.EscapeDataString(route.Node)}");
         queryParts.Add($"sid={Uri.EscapeDataString(sessionId)}");
         queryParts.Add($"last_ack={lastAck}");
+        if (resume)
+            queryParts.Add("resume=1");
 
         builder.Query = string.Join("&", queryParts);
         return builder.Uri;
@@ -170,12 +205,29 @@ public sealed class ProxyConfigModel
         return hostOnlyMatch;
     }
 
-    private IPAddress[]? GetCachedAddresses(string host, Func<string, IPAddress[]?> resolver)
+    private IPAddress[]? GetCachedAddresses(string host, Func<string, IPAddress[]?>? dnsResolver, bool useSyncDns)
     {
-        var now = DateTime.UtcNow;
-        if (_dnsCache.TryGetValue(host, out var cached) && cached.ExpiresUtc > now)
-            return cached.Addresses;
+        var now = UtcNowProvider();
+        if (_dnsCache.TryGetValue(host, out var cached))
+        {
+            if (cached.ExpiresUtc > now)
+                return cached.Addresses;
 
+            if (!useSyncDns)
+            {
+                // Stale-while-revalidate: refresh in background and immediately return last known IPs.
+                TriggerBackgroundDnsRefresh(host, dnsResolver);
+                return cached.Addresses;
+            }
+        }
+
+        if (!useSyncDns)
+        {
+            TriggerBackgroundDnsRefresh(host, dnsResolver);
+            return Array.Empty<IPAddress>();
+        }
+
+        var resolver = dnsResolver ?? ResolveHostAddressesWithTimeout;
         IPAddress[]? resolved = null;
         try
         {
@@ -186,9 +238,61 @@ public sealed class ProxyConfigModel
             // Ignore DNS failure; fail open so game traffic isn't stalled.
         }
 
-        var addrs = resolved ?? Array.Empty<IPAddress>();
-        _dnsCache[host] = (now.Add(addrs.Length > 0 ? DnsCacheTtl : TimeSpan.FromSeconds(10)), addrs);
-        return addrs;
+        return UpdateDnsCache(host, resolved);
+    }
+
+    private IPAddress[] UpdateDnsCache(string host, IPAddress[]? resolved)
+    {
+        var now = UtcNowProvider();
+        if (resolved is { Length: > 0 })
+        {
+            _dnsCache[host] = (now.Add(DnsCacheTtl), resolved);
+            return resolved;
+        }
+
+        var retryAt = now.Add(DnsFailureRetryTtl);
+        var updated = _dnsCache.AddOrUpdate(
+            host,
+            static (_, retry) => (retry, Array.Empty<IPAddress>()),
+            static (_, existing, retry) => existing.Addresses.Length > 0 ? (retry, existing.Addresses) : (retry, Array.Empty<IPAddress>()),
+            retryAt);
+        return updated.Addresses;
+    }
+
+    private void TriggerBackgroundDnsRefresh(string host, Func<string, IPAddress[]?>? dnsResolver)
+    {
+        if (!_dnsInFlight.TryAdd(host, 0))
+            return;
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                IPAddress[]? resolved = null;
+                try
+                {
+                    if (dnsResolver != null)
+                    {
+                        resolved = dnsResolver(host);
+                    }
+                    else
+                    {
+                        using var cts = new CancellationTokenSource(DnsLookupTimeout);
+                        resolved = await Dns.GetHostAddressesAsync(host, cts.Token).ConfigureAwait(false);
+                    }
+                }
+                catch
+                {
+                    // Ignore DNS failure or timeout; fail open.
+                }
+
+                UpdateDnsCache(host, resolved);
+            }
+            finally
+            {
+                _dnsInFlight.TryRemove(host, out _);
+            }
+        });
     }
 
     private static IPAddress[]? ResolveHostAddressesWithTimeout(string host)

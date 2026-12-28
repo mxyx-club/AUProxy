@@ -143,7 +143,7 @@ public sealed class AUProxyPlugin : BasePlugin
     public override bool Unload()
     {
         AppDomain.CurrentDomain.ProcessExit -= OnProcessExit;
-        ProxySessionManager.StopActive("plugin unload");
+        ProxySessionManager.StopActive("plugin unload", synchronous: true);
 
         if (_overlay != null)
         {
@@ -187,6 +187,6 @@ public sealed class AUProxyPlugin : BasePlugin
 
     private static void OnProcessExit(object? sender, EventArgs e)
     {
-        ProxySessionManager.StopActive("process exit");
+        ProxySessionManager.StopActive("process exit", synchronous: true);
     }
 }

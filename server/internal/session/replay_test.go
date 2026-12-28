@@ -89,3 +89,126 @@ func TestUnreliableQueueClear(t *testing.T) {
 		t.Fatalf("unexpected clear state: n=%d len=%d dropped=%d", n, q.Len(), q.Dropped())
 	}
 }
+
+func TestReplayBufferRingWraparoundAndReuse(t *testing.T) {
+	buf := NewReplayBuffer(4, 1024)
+	reusable := make([]ReplayItem, 0, 8)
+
+	for i := 1; i <= 50; i++ {
+		seq := buf.Push([]byte{0x01, byte(i)})
+		if seq != uint32(i) {
+			t.Fatalf("expected seq %d, got %d", i, seq)
+		}
+		if i > 2 {
+			buf.Ack(uint32(i - 2))
+		}
+		reusable = buf.ReplayAfterInto(uint32(i-1), reusable)
+		if len(reusable) != 1 || reusable[0].Seq != uint32(i) || reusable[0].Payload[1] != byte(i) {
+			t.Fatalf("iteration %d unexpected replay: %+v", i, reusable)
+		}
+	}
+
+	// Ensure up-to-date ack returns empty slice reusing capacity.
+	reusable = buf.ReplayAfterInto(50, reusable)
+	if len(reusable) != 0 {
+		t.Fatalf("expected empty replay for ack=50, got %d", len(reusable))
+	}
+}
+
+func TestUnreliableQueueRingWraparoundWithPoolRelease(t *testing.T) {
+	q := NewUnreliableQueue(4)
+	for i := 0; i < 120; i++ {
+		payload := []byte{0x00, byte(i), byte(i >> 1)}
+		q.Enqueue(payload)
+		if i%3 == 0 {
+			got, ok := q.TryDequeue()
+			if !ok {
+				t.Fatalf("expected item at iteration %d", i)
+			}
+			if len(got) != 3 || got[0] != 0x00 {
+				t.Fatalf("corrupted pooled payload: %v", got)
+			}
+			ReleaseUnreliableBuffer(got)
+		}
+	}
+
+	// Drain remaining and verify monotonic newest entries.
+	var prev byte
+	first := true
+	count := 0
+	for {
+		got, ok := q.TryDequeue()
+		if !ok {
+			break
+		}
+		if !first && got[1] <= prev {
+			t.Fatalf("expected strictly increasing items, got prev=%d curr=%d", prev, got[1])
+		}
+		prev = got[1]
+		first = false
+		count++
+		ReleaseUnreliableBuffer(got)
+	}
+	if count != 4 {
+		t.Fatalf("expected 4 remaining items after overflow, got %d", count)
+	}
+	if q.Len() != 0 {
+		t.Fatalf("expected empty queue, got %d", q.Len())
+	}
+}
+
+func TestReplayBufferHasEvictedAfter(t *testing.T) {
+	buf := NewReplayBuffer(2, 1024)
+	buf.Push([]byte{0x01, 1})
+	buf.Push([]byte{0x01, 2})
+	if buf.HasEvictedAfter(0) || buf.MaxEvictedSeq() != 0 {
+		t.Fatal("expected no eviction yet")
+	}
+	buf.Push([]byte{0x01, 3}) // evicts seq 1
+	if buf.MaxEvictedSeq() != 1 {
+		t.Fatalf("expected maxEvictedSeq=1, got %d", buf.MaxEvictedSeq())
+	}
+	if !buf.HasEvictedAfter(0) {
+		t.Fatal("expected HasEvictedAfter(0) to be true")
+	}
+	if buf.HasEvictedAfter(1) {
+		t.Fatal("expected HasEvictedAfter(1) to be false")
+	}
+}
+
+func TestReplayBufferAckCheckedAndReplayAfterCheckedInto(t *testing.T) {
+	buf := NewReplayBuffer(2, 1024)
+	buf.Push([]byte{0x01, 1})
+	buf.Push([]byte{0x01, 2})
+
+	// No eviction yet: AckChecked prunes seq=1 and ReplayAfterCheckedInto returns seq=2 with gap=false.
+	evicted, maxEvicted := buf.AckChecked(1)
+	if evicted || maxEvicted != 0 || buf.Len() != 1 {
+		t.Fatalf("unexpected AckChecked before eviction: evicted=%v maxEvicted=%d len=%d", evicted, maxEvicted, buf.Len())
+	}
+
+	items, gap, maxEvicted := buf.ReplayAfterCheckedInto(1, nil)
+	if gap || maxEvicted != 0 || len(items) != 1 || items[0].Seq != 2 {
+		t.Fatalf("unexpected ReplayAfterCheckedInto before eviction: gap=%v maxEvicted=%d items=%+v", gap, maxEvicted, items)
+	}
+
+	// Push seq=3 (ok, len=2) and seq=4 (evicts seq=2 -> maxEvictedSeq=2).
+	buf.Push([]byte{0x01, 3})
+	buf.Push([]byte{0x01, 4})
+
+	evicted, maxEvicted = buf.AckChecked(1)
+	if !evicted || maxEvicted != 2 || buf.Len() != 2 {
+		t.Fatalf("expected AckChecked(1) to report eviction without pruning: evicted=%v maxEvicted=%d len=%d", evicted, maxEvicted, buf.Len())
+	}
+
+	items, gap, maxEvicted = buf.ReplayAfterCheckedInto(1, items)
+	if !gap || maxEvicted != 2 || len(items) != 0 {
+		t.Fatalf("expected ReplayAfterCheckedInto(1) gap=true maxEvicted=2, got gap=%v maxEvicted=%d len=%d", gap, maxEvicted, len(items))
+	}
+
+	// Cursor at maxEvictedSeq (2) is contiguous again.
+	items, gap, maxEvicted = buf.ReplayAfterCheckedInto(2, items)
+	if gap || maxEvicted != 2 || len(items) != 2 || items[0].Seq != 3 || items[1].Seq != 4 {
+		t.Fatalf("unexpected ReplayAfterCheckedInto(2): gap=%v maxEvicted=%d items=%+v", gap, maxEvicted, items)
+	}
+}

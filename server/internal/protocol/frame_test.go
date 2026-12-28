@@ -3,6 +3,7 @@ package protocol
 import (
 	"bytes"
 	"errors"
+	"io"
 	"testing"
 )
 
@@ -106,5 +107,53 @@ func TestDecodeValidation(t *testing.T) {
 	// Oversized payload on encode
 	if _, err := Encode(Frame{Type: TypeDataSequenced, Seq: 1, Payload: make([]byte, MaxUdpPayloadSize+1)}); !errors.Is(err, ErrPayloadTooLarge) {
 		t.Fatalf("expected ErrPayloadTooLarge, got %v", err)
+	}
+}
+
+func TestEncodeToMatchesEncodeAndRejectsShortBuffer(t *testing.T) {
+	cases := []Frame{
+		{Type: TypeDataSequenced, Seq: 7, Ack: 3, Payload: []byte{0x01, 0xAA, 0xBB}},
+		{Type: TypeDataUnreliable, Ack: 11, Payload: []byte{0x00, 0x10, 0x20, 0x30}},
+		{Type: TypeAck, Ack: 999},
+		{Type: TypeWelcome, Flags: WelcomeFlagResumed, Ack: 55},
+		{Type: TypeClose, Reason: 3, Payload: []byte("bye")},
+		{Type: TypeClose, Reason: 0},
+	}
+
+	var dst [MaxWsFrameSize]byte
+	for _, f := range cases {
+		want, err := Encode(f)
+		if err != nil {
+			t.Fatalf("Encode failed: %v", err)
+		}
+		n, err := EncodeTo(dst[:], f)
+		if err != nil {
+			t.Fatalf("EncodeTo failed: %v", err)
+		}
+		if n != len(want) || !bytes.Equal(dst[:n], want) {
+			t.Fatalf("EncodeTo mismatch: got %x want %x", dst[:n], want)
+		}
+		if _, err := EncodeTo(dst[:n-1], f); !errors.Is(err, io.ErrShortBuffer) {
+			t.Fatalf("expected io.ErrShortBuffer, got %v", err)
+		}
+	}
+}
+
+func BenchmarkEncodeToDecode(b *testing.B) {
+	payload := make([]byte, 128)
+	payload[0] = 0x01
+	f := Frame{Type: TypeDataSequenced, Seq: 42, Ack: 19, Payload: payload}
+	var buf [MaxWsFrameSize]byte
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		n, err := EncodeTo(buf[:], f)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if _, err := Decode(buf[:n]); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

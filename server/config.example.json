@@ -2,7 +2,7 @@
   "listen_addr": "127.0.0.1:22024",
   "ws_path": "/ws-tunnel",
   "health_path": "/healthz",
-  "relay_token": "CHANGE_ME_TO_A_RANDOM_STRING",
+  "relay_token": "",
   "default_node": "default",
   "nodes": {
     "default": "127.0.0.1:22023",
@@ -11,7 +11,7 @@
   "trust_proxy_headers": true,
   "max_sessions": 200,
   "max_sessions_per_ip": 8,
-  "resume_grace_seconds": 30,
+  "resume_grace_seconds": 45,
   "idle_keepalive_seconds": 5,
   "read_timeout_seconds": 20,
   "write_timeout_seconds": 10,
