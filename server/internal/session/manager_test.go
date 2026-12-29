@@ -1,10 +1,13 @@
 package session
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"net"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/auproxy/server/internal/config"
 )
@@ -150,5 +153,79 @@ func TestManagerConcurrentCrossIPResumeAndDraining(t *testing.T) {
 	}
 	if _, _, err := mgr.AcquireOrResume("cccccccccccccccc0000000000000002", sec, "default", "127.0.0.1:22023", "203.0.113.9", false); !errors.Is(err, ErrServerDraining) {
 		t.Fatalf("expected ErrServerDraining on AcquireOrResume after CloseAll, got %v", err)
+	}
+}
+
+func TestManagerGracefulDrainAllowsExistingResumeAndWaitDrained(t *testing.T) {
+	cfg := config.Default()
+	mgr := NewManager(cfg, nil)
+
+	sid1 := "dddddddddddddddd0000000000000001"
+	sec1 := "eeeeeeeeeeeeeeee0000000000000001"
+	sidNew := "ffffffffffffffff0000000000000002"
+
+	s1, resumed, err := mgr.AcquireOrResume(sid1, sec1, "default", "127.0.0.1:22023", "203.0.113.10", false)
+	if err != nil || resumed || s1 == nil {
+		t.Fatalf("acquire s1 failed: resumed=%v err=%v", resumed, err)
+	}
+
+	mgr.StartDraining()
+	h := mgr.Health()
+	if h.Status != "draining" || !h.Draining || h.ActiveSessions != 1 {
+		t.Fatalf("unexpected health while draining: %+v", h)
+	}
+
+	// New sessions must be rejected with ErrServerDraining.
+	if err := mgr.Precheck(sidNew, sec1, "default", "203.0.113.11", false); !errors.Is(err, ErrServerDraining) {
+		t.Fatalf("expected ErrServerDraining for new session Precheck, got %v", err)
+	}
+	if _, _, err := mgr.AcquireOrResume(sidNew, sec1, "default", "127.0.0.1:22023", "203.0.113.11", false); !errors.Is(err, ErrServerDraining) {
+		t.Fatalf("expected ErrServerDraining for new session AcquireOrResume, got %v", err)
+	}
+
+	// Existing active session must still be allowed to resume during drain.
+	if err := mgr.Precheck(sid1, sec1, "default", "203.0.113.12", true); err != nil {
+		t.Fatalf("expected existing session Precheck to succeed during drain, got %v", err)
+	}
+	got, resumed, err := mgr.AcquireOrResume(sid1, sec1, "default", "127.0.0.1:22023", "203.0.113.12", true)
+	if err != nil || !resumed || got != s1 {
+		t.Fatalf("expected existing session AcquireOrResume to succeed during drain, got resumed=%v err=%v", resumed, err)
+	}
+	if err := mgr.CommitResume(got, "203.0.113.12"); err != nil {
+		t.Fatalf("expected CommitResume to succeed during drain, got %v", err)
+	}
+
+	drainedCh := make(chan bool, 1)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	go func() {
+		drainedCh <- mgr.WaitDrained(ctx)
+	}()
+
+	s1.Close("match finished")
+	if !<-drainedCh {
+		t.Fatal("expected WaitDrained to return true once last session closed")
+	}
+}
+
+func TestManagerResolveUDPAddrFallsBackToStaleCacheOnFailure(t *testing.T) {
+	cfg := config.Default()
+	mgr := NewManager(cfg, nil)
+
+	staleAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 22023}
+	key := "nonexistent.invalid.auproxy.local:22023"
+	mgr.addrCacheMu.Lock()
+	mgr.addrCache[key] = cachedUDPAddr{
+		addr:      staleAddr,
+		expiresAt: time.Now().Add(-time.Minute),
+	}
+	mgr.addrCacheMu.Unlock()
+
+	got, err := mgr.resolveUDPAddr(key)
+	if err != nil {
+		t.Fatalf("expected stale cache fallback on DNS failure, got err=%v", err)
+	}
+	if got != staleAddr {
+		t.Fatalf("expected cached stale addr %v, got %v", staleAddr, got)
 	}
 }

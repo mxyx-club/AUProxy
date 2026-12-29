@@ -24,6 +24,11 @@ internal sealed class AUProxyOverlayBehaviour : MonoBehaviour
 
     private bool _stylesReady;
     private string? _lastGuiError;
+    private string? _cachedRawWssUrl;
+    private string _cachedMaskedWssLabel = "中转地址：未配置";
+    private string? _cachedRawTargets;
+    private string? _cachedRawRoutes;
+    private string _cachedMaskedTargetsLabel = "目标私服：未配置";
     private Font? _uiFont;
     private Texture2D? _panelBgTex;
     private Texture2D? _headerBgTex;
@@ -190,14 +195,26 @@ internal sealed class AUProxyOverlayBehaviour : MonoBehaviour
         }
         cy += 22f;
 
-        var wss = EndpointMasker.MaskWssUrl(AUProxyPlugin.WssUrl.Value);
-        GUI.Label(new Rect(cardRect.x + 12f, cy, cardRect.width - 24f, 24f), $"中转地址：{TrimMiddle(wss, 42)}", _labelStyle!);
+        var rawWss = AUProxyPlugin.WssUrl.Value ?? string.Empty;
+        if (!string.Equals(_cachedRawWssUrl, rawWss, StringComparison.Ordinal))
+        {
+            _cachedRawWssUrl = rawWss;
+            _cachedMaskedWssLabel = $"中转地址：{TrimMiddle(EndpointMasker.MaskWssUrl(rawWss), 42)}";
+        }
+        GUI.Label(new Rect(cardRect.x + 12f, cy, cardRect.width - 24f, 24f), _cachedMaskedWssLabel, _labelStyle!);
         cy += 22f;
 
-        var targets = EndpointMasker.MaskTargetsDisplay(
-            AUProxyPlugin.TargetServers.Value,
-            AUProxyPlugin.ServerRoutes.Value);
-        GUI.Label(new Rect(cardRect.x + 12f, cy, cardRect.width - 24f, 24f), $"目标私服：{TrimMiddle(targets, 42)}", _labelStyle!);
+        var rawTargets = AUProxyPlugin.TargetServers.Value ?? string.Empty;
+        var rawRoutes = AUProxyPlugin.ServerRoutes.Value ?? string.Empty;
+        if (!string.Equals(_cachedRawTargets, rawTargets, StringComparison.Ordinal) ||
+            !string.Equals(_cachedRawRoutes, rawRoutes, StringComparison.Ordinal))
+        {
+            _cachedRawTargets = rawTargets;
+            _cachedRawRoutes = rawRoutes;
+            var targets = EndpointMasker.MaskTargetsDisplay(rawTargets, rawRoutes);
+            _cachedMaskedTargetsLabel = $"目标私服：{TrimMiddle(targets, 42)}";
+        }
+        GUI.Label(new Rect(cardRect.x + 12f, cy, cardRect.width - 24f, 24f), _cachedMaskedTargetsLabel, _labelStyle!);
 
         y += 134f;
 

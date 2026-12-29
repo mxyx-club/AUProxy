@@ -12,6 +12,9 @@ ExecStart=/opt/auproxy/auproxy-relay -config /etc/auproxy/config.json
 Restart=always
 RestartSec=3
 LimitNOFILE=65536
+KillMode=mixed
+# 若在 config.json 启用了 shutdown_drain_seconds（如 600s 等待现有对局自然结束），请将 TimeoutStopSec 调至略大于该值：
+# TimeoutStopSec=610
 
 # 内存软/硬上限保护（防止同机极端重放缓冲膨胀连带触发 OOM 杀死 Impostor）
 Environment="GOMEMLIMIT=200MiB"

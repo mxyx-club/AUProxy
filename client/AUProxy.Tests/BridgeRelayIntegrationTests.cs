@@ -799,6 +799,163 @@ public sealed class BridgeRelayIntegrationTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task ServerShutdownCloseReason4_ClientFailsFastImmediately()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+
+        var serverTask = Task.Run(async () =>
+        {
+            var (ws, _) = await AcceptMinimalServerWebSocketAsync(listener, cts.Token);
+            using (ws)
+            {
+                await SendFrameAsync(ws, new TunnelFrame { Type = FrameType.Welcome, Flags = 0, Ack = 0 }, cts.Token);
+                await Task.Delay(80, cts.Token);
+                await SendFrameAsync(ws, new TunnelFrame
+                {
+                    Type = FrameType.Close,
+                    Reason = TunnelProtocol.CloseReasonServerShutdown,
+                    Payload = Encoding.UTF8.GetBytes("server shutdown"),
+                }, cts.Token);
+                await Task.Delay(200, cts.Token);
+            }
+        }, cts.Token);
+
+        var route = new ResolvedRoute("shutdown.test", 22023, "default", $"ws://127.0.0.1:{port}/ws-tunnel");
+        using var bridge = new LocalUdpWssBridge(route, resumeTimeoutSeconds: 30);
+        bridge.Start();
+        await WaitUntilAsync(() => bridge.State == BridgeState.Connected, TimeSpan.FromSeconds(4));
+        await WaitUntilAsync(() => bridge.State == BridgeState.Failed, TimeSpan.FromSeconds(3));
+        Assert.Equal(0, bridge.GetStats().ReconnectCount);
+        await serverTask;
+    }
+
+    [Fact]
+    public async Task Reconnect503Draining_FailsFast_WhileInitialConnect503Retries()
+    {
+        // Case A: Initial connect receives 503 once, retries, and succeeds on attempt #2.
+        using (var listener = new TcpListener(IPAddress.Loopback, 0))
+        {
+            listener.Start();
+            var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(6));
+
+            var serverTask = Task.Run(async () =>
+            {
+                await RejectWithHttpStatusAsync(listener, 503, "Service Unavailable", cts.Token);
+                var (ws, _) = await AcceptMinimalServerWebSocketAsync(listener, cts.Token);
+                using (ws)
+                {
+                    await SendFrameAsync(ws, new TunnelFrame { Type = FrameType.Welcome, Flags = 0, Ack = 0 }, cts.Token);
+                    await Task.Delay(500, cts.Token);
+                }
+            }, cts.Token);
+
+            var route = new ResolvedRoute("init503.test", 22023, "default", $"ws://127.0.0.1:{port}/ws-tunnel");
+            using var bridge = new LocalUdpWssBridge(
+                route: route,
+                resumeTimeoutSeconds: 10,
+                reconnectBackoffOverride: new[] { TimeSpan.FromMilliseconds(60) });
+            bridge.Start();
+            await WaitUntilAsync(() => bridge.State == BridgeState.Connected, TimeSpan.FromSeconds(4));
+            bridge.Dispose();
+            await serverTask;
+        }
+
+        // Case B: Already connected session receives 503 on resume=1 reconnect -> must fail fast!
+        using (var listener = new TcpListener(IPAddress.Loopback, 0))
+        {
+            listener.Start();
+            var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(6));
+            var reconnectAttempts = 0;
+
+            var serverTask = Task.Run(async () =>
+            {
+                var (ws1, _) = await AcceptMinimalServerWebSocketAsync(listener, cts.Token);
+                using (ws1)
+                {
+                    await SendFrameAsync(ws1, new TunnelFrame { Type = FrameType.Welcome, Flags = 0, Ack = 0 }, cts.Token);
+                    await Task.Delay(80, cts.Token);
+                }
+
+                Interlocked.Increment(ref reconnectAttempts);
+                await RejectWithHttpStatusAsync(listener, 503, "Service Unavailable", cts.Token);
+            }, cts.Token);
+
+            var route = new ResolvedRoute("resume503.test", 22023, "default", $"ws://127.0.0.1:{port}/ws-tunnel");
+            using var bridge = new LocalUdpWssBridge(
+                route: route,
+                resumeTimeoutSeconds: 30,
+                reconnectBackoffOverride: new[] { TimeSpan.FromMilliseconds(50) });
+            bridge.Start();
+            await WaitUntilAsync(() => bridge.State == BridgeState.Failed, TimeSpan.FromSeconds(4));
+            Assert.Equal(1, Volatile.Read(ref reconnectAttempts));
+            await serverTask;
+        }
+    }
+
+    [Fact]
+    public async Task NetworkAddressChange_TriggersImmediateReconnectWithoutWaitingForWatchdog()
+    {
+        var route = new ResolvedRoute("hk.test", 22023, "hk", $"ws://127.0.0.1:{_relayPort}/ws-tunnel");
+        using var bridge = new LocalUdpWssBridge(
+            route: route,
+            relayToken: RelayToken,
+            resumeTimeoutSeconds: 15,
+            idleKeepaliveSeconds: 2,
+            idleWatchdogSeconds: 15,
+            reconnectBackoffOverride: new[] { TimeSpan.FromMilliseconds(50) });
+
+        bridge.Start();
+        await WaitUntilAsync(() => bridge.State == BridgeState.Connected, TimeSpan.FromSeconds(5));
+
+        using var fakeGame = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        var bridgeEp = new IPEndPoint(IPAddress.Loopback, bridge.LocalPort);
+
+        await fakeGame.SendAsync(new byte[] { 0x08, 0x01, 0x02 }, 3, bridgeEp);
+        var srv1 = await ReceiveWithTimeoutAsync(_fakeHkImpostor, TimeSpan.FromSeconds(3));
+        var originalPort = srv1.RemoteEndPoint.Port;
+
+        var sw = Stopwatch.StartNew();
+        bridge.TriggerNetworkAddressChangedForTesting();
+
+        await WaitUntilAsync(() => bridge.State == BridgeState.Connected && bridge.GetStats().ReconnectCount >= 1, TimeSpan.FromSeconds(3));
+        sw.Stop();
+        Assert.True(sw.ElapsedMilliseconds < 2500, $"Expected fast reconnect on network change, took {sw.ElapsedMilliseconds}ms");
+
+        // Verify UDP source port preserved after immediate reconnect.
+        await fakeGame.SendAsync(new byte[] { 0x01, 0xAA, 0xBB }, 3, bridgeEp);
+        var srv2 = await ReceiveWithTimeoutAsync(_fakeHkImpostor, TimeSpan.FromSeconds(3));
+        Assert.Equal(originalPort, srv2.RemoteEndPoint.Port);
+        Assert.Equal(new byte[] { 0x01, 0xAA, 0xBB }, srv2.Buffer);
+
+        bridge.Dispose();
+        await WaitUntilAsync(async () => (await GetActiveSessionsAsync()) == 0, TimeSpan.FromSeconds(3));
+    }
+
+    private static async Task RejectWithHttpStatusAsync(TcpListener listener, int statusCode, string reasonPhrase, CancellationToken ct)
+    {
+        using var tcp = await listener.AcceptTcpClientAsync(ct);
+        await using var stream = tcp.GetStream();
+        var buf = new byte[4096];
+        var total = 0;
+        while (total < buf.Length)
+        {
+            var n = await stream.ReadAsync(buf.AsMemory(total, buf.Length - total), ct);
+            if (n <= 0) break;
+            total += n;
+            if (Encoding.ASCII.GetString(buf, 0, total).Contains("\r\n\r\n", StringComparison.Ordinal))
+                break;
+        }
+        var resp = $"HTTP/1.1 {statusCode} {reasonPhrase}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        await stream.WriteAsync(Encoding.ASCII.GetBytes(resp), ct);
+        await stream.FlushAsync(ct);
+    }
+
     private static async Task<(WebSocket Ws, string RequestPath)> AcceptMinimalServerWebSocketAsync(TcpListener listener, CancellationToken ct)
     {
         var tcp = await listener.AcceptTcpClientAsync(ct);

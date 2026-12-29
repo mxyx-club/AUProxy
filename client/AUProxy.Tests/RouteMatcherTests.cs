@@ -196,4 +196,29 @@ public sealed class RouteMatcherTests
         Assert.NotNull(general);
         Assert.Equal("general", general!.Node);
     }
+
+    [Fact]
+    public async Task PrewarmDnsCache_AlsoWarmsWssRelayHosts()
+    {
+        var model = new ProxyConfigModel(
+            wssUrl: "wss://relay-main.example.com/ws-tunnel",
+            serverRoutesRaw: "game.example.com=>hk|wss://relay-hk.example.com:8443/ws",
+            targetServersRaw: "private.example.com");
+
+        var resolvedHosts = new System.Collections.Concurrent.ConcurrentBag<string>();
+        model.PrewarmDnsCache(host =>
+        {
+            resolvedHosts.Add(host);
+            return new[] { IPAddress.Parse("198.51.100.10") };
+        });
+
+        var deadline = DateTime.UtcNow.AddSeconds(2);
+        while (DateTime.UtcNow < deadline && resolvedHosts.Count < 4)
+            await Task.Delay(20);
+
+        Assert.Contains("relay-main.example.com", resolvedHosts);
+        Assert.Contains("relay-hk.example.com", resolvedHosts);
+        Assert.Contains("game.example.com", resolvedHosts);
+        Assert.Contains("private.example.com", resolvedHosts);
+    }
 }

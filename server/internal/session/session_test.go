@@ -312,3 +312,49 @@ func TestSessionStaleLowerLastAckDoesNotKillActiveReplacement(t *testing.T) {
 		t.Fatalf("expected active ws2 session to remain alive, closed=%v closeCount=%d", s.IsClosed(), closeCount.Load())
 	}
 }
+
+func TestSessionCloseWithFrameSendsServerShutdownReason4(t *testing.T) {
+	s := newTestSession(t, 16, nil)
+	srvWS, cliWS := newTestWSPair(t)
+	if _, err := s.AttachWS(srvWS, 0, "127.0.0.1", false); err != nil {
+		t.Fatalf("AttachWS: %v", err)
+	}
+	w := readTestFrame(t, cliWS, 2*time.Second)
+	if w.Type != protocol.TypeWelcome {
+		t.Fatalf("expected WELCOME, got %+v", w)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.CloseWithFrame(protocol.CloseReasonServerShutdown, "server shutdown", time.Second)
+	}()
+
+	fr := readTestFrame(t, cliWS, 2*time.Second)
+	if fr.Type != protocol.TypeClose || fr.Reason != protocol.CloseReasonServerShutdown {
+		t.Fatalf("expected CLOSE(reason=%d), got %+v", protocol.CloseReasonServerShutdown, fr)
+	}
+	<-done
+	if !s.IsClosed() {
+		t.Fatal("expected session closed after CloseWithFrame")
+	}
+}
+
+func TestSessionUnverifiedGraceDurationCappedAtFiveSeconds(t *testing.T) {
+	s := newTestSession(t, 16, nil)
+	s.cfg.ResumeGraceSeconds = 45
+	if got := s.detachGraceDuration(); got != unverifiedGraceMax {
+		t.Fatalf("expected unverified grace=%s, got %s", unverifiedGraceMax, got)
+	}
+
+	s.cfg.ResumeGraceSeconds = 1
+	if got := s.detachGraceDuration(); got != time.Second {
+		t.Fatalf("expected configured shorter grace=1s, got %s", got)
+	}
+
+	s.cfg.ResumeGraceSeconds = 45
+	s.hasClientTraffic.Store(true)
+	if got := s.detachGraceDuration(); got != 45*time.Second {
+		t.Fatalf("expected verified grace=45s after client traffic, got %s", got)
+	}
+}

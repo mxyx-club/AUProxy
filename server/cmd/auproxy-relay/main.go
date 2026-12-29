@@ -36,14 +36,35 @@ func main() {
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
-	sigCh := make(chan os.Signal, 1)
+	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 	shutdownDone := make(chan struct{})
 
 	go func() {
 		defer close(shutdownDone)
 		sig := <-sigCh
-		logger.Printf("received signal %s, draining and shutting down...", sig)
+		if cfg.ShutdownDrainSeconds > 0 {
+			logger.Printf("received signal %s, entering graceful drain (max %ds; send second signal to force close)...", sig, cfg.ShutdownDrainSeconds)
+			relayServer.StartDraining()
+			drainCtx, drainCancel := context.WithTimeout(context.Background(), time.Duration(cfg.ShutdownDrainSeconds)*time.Second)
+			drainedCh := make(chan bool, 1)
+			go func() {
+				drainedCh <- relayServer.WaitDrained(drainCtx)
+			}()
+			select {
+			case drained := <-drainedCh:
+				if drained {
+					logger.Printf("all active sessions drained cleanly")
+				} else {
+					logger.Printf("graceful drain timeout (%ds) reached; closing remaining sessions", cfg.ShutdownDrainSeconds)
+				}
+			case sig2 := <-sigCh:
+				logger.Printf("received second signal %s during drain; forcing immediate shutdown", sig2)
+			}
+			drainCancel()
+		} else {
+			logger.Printf("received signal %s, draining and shutting down...", sig)
+		}
 		relayServer.CloseAll()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()

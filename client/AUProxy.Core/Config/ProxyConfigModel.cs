@@ -55,17 +55,34 @@ public sealed class ProxyConfigModel
     }
 
     /// <summary>
-    /// Asynchronously pre-warms DNS entries for all domain-based route rules so main-thread
-    /// ResolveRoute calls never block on DNS resolution.
+    /// Asynchronously pre-warms DNS entries for all domain-based route rules and WSS relay hosts
+    /// so main-thread ResolveRoute and initial WSS connect never stall on cold DNS lookups.
     /// </summary>
     public void PrewarmDnsCache(Func<string, IPAddress[]?>? dnsResolver = null)
     {
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        void WarmHost(string? rawHost)
+        {
+            var host = NormalizeHost(rawHost);
+            if (string.IsNullOrEmpty(host) || IsLoopbackHost(host) || IPAddress.TryParse(host, out _) || !seen.Add(host))
+                return;
+            TriggerBackgroundDnsRefresh(host, dnsResolver);
+        }
+
+        void WarmWsUrlHost(string? wsUrl)
+        {
+            if (string.IsNullOrWhiteSpace(wsUrl))
+                return;
+            if (Uri.TryCreate(wsUrl.Trim(), UriKind.Absolute, out var uri))
+                WarmHost(uri.Host);
+        }
+
+        WarmWsUrlHost(WssUrl);
         foreach (var rule in _rules)
         {
-            if (IPAddress.TryParse(rule.Host, out _) || !seen.Add(rule.Host))
-                continue;
-            TriggerBackgroundDnsRefresh(rule.Host, dnsResolver);
+            WarmHost(rule.Host);
+            WarmWsUrlHost(rule.WssUrlOverride);
         }
     }
 

@@ -36,7 +36,7 @@ wss://<host>[:<port>]/ws-tunnel?node=<nodeAlias>&sid=<hexId>&last_ack=<uint32>[&
 | `403 Forbidden` | 恢复已有 `sid` 时 `X-Session-Secret` 不匹配 | 永久性错误，停止重试 |
 | `410 Gone` | 携带 `resume=1` 重连但会话已不存在或宽限期已过 | 永久性错误，立即失败且不会新建孤儿会话 |
 | `429 Too Many Requests` | 超过服务端 `max_sessions` 或 `max_sessions_per_ip` | 临时性限流，按退避策略重试至超时 |
-| `503 Service Unavailable` | 服务端正在优雅停机（draining） | 停止接收新会话，等待进程重启 |
+| `503 Service Unavailable` | 服务端正在优雅停机（draining）拒绝新会话 | 首次连接按退避重试等待重启恢复；`resume=1` 重连视为永久失败立即终止（旧会话无法跨进程恢复） |
 
 > 升级成功后若遇到并发竞态导致的配额耗尽或校验失败，服务端会通过 WebSocket Close 帧返回 `1013 (Try Again Later)` 或 `1008 (Policy Violation)`。
 
@@ -81,6 +81,7 @@ wss://<host>[:<port>]/ws-tunnel?node=<nodeAlias>&sid=<hexId>&last_ack=<uint32>[&
 | `0` | 正常关闭（客户端主动停止/退出）；服务端收到后**立即释放**对应 UDP Socket 与 IP 配额，无需等待宽限期 |
 | `2` | 重放不完整 / 序列缺口（重放缓冲容量溢出或检测到 `c2s`/`s2c` 跳号缺口）；终止会话，不静默丢帧 |
 | `3` | 会话状态不匹配 / 已过期（例如 `last_ack > LastAssignedSeq()`，或升级竞态窗口内会话失效） |
+| `4` | 服务端停机或重启通知（`CloseAll` 并发发送）；客户端立即转入 `Failed` 不再白等重连超时 |
 
 ---
 
@@ -98,14 +99,17 @@ wss://<host>[:<port>]/ws-tunnel?node=<nodeAlias>&sid=<hexId>&last_ack=<uint32>[&
 
 | 机制 | 默认值 | 作用 |
 | --- | --- | --- |
-| 服务端 `idle_keepalive_seconds` | `5s` | 空闲时发送 5 字节 `ACK` 二进制帧 + WebSocket `Ping` 控制帧 |
-| 服务端 `read_timeout_seconds` | `20s` | 读超时（收到数据帧或 `Pong` 均刷新 deadline；按节流间隔更新） |
+| 服务端 `idle_keepalive_seconds` | `2s` | 仅真正空闲满 `2s` 无下行帧时发送 5 字节 `ACK` 二进制帧 + WebSocket `Ping` 控制帧（必须 `< 6s`） |
+| 服务端 `read_timeout_seconds` | `10s` | 读超时（收到数据帧或 `Pong` 均刷新 deadline；按节流间隔更新） |
 | 服务端 `write_timeout_seconds` | `10s` | 写超时（按节流间隔更新） |
-| 服务端 `resume_grace_seconds` | `45s` | WS 异常断开后保留 UDP Socket 与重放缓冲的宽限期（建议明显大于客户端 `ResumeTimeoutSeconds`） |
-| 客户端 `idleKeepaliveInterval` | `5s` | 客户端 `ClientWebSocket.KeepAliveInterval` 与空闲 `ACK` 周期 |
-| 客户端 `idleWatchdogTimeout` | `15s` | 超过 15s 未收到任何服务端字节时主动断开并触发无感重连 |
-| 客户端 `ResumeTimeoutSeconds` | `30s` | 断线重连总超时时间（可配置 `5~120s`） |
-| 客户端重连退避 | `200ms → 500ms → 1s → 2s → 3s` | 连续失败后的退避间隔 |
+| 服务端 `resume_grace_seconds` | `45s` | WS 异常断开后保留 UDP Socket 与重放缓冲的宽限期（从未收到客户端上行流量的空连接上限缩至 `5s`） |
+| 客户端 `idleKeepaliveInterval` | `2s` | 客户端 `ClientWebSocket.KeepAliveInterval` 与空闲 `ACK` 周期 |
+| 客户端 `idleWatchdogTimeout` | `6s` | 超过 `6s` 未收到服务端字节或写操作卡死 `3s` 时主动断开并触发重连（配合网卡变更事件 `NetworkAddressChanged` 毫秒级触发） |
+| 客户端单次建链 / `WELCOME` 超时 | 首连 `5s` / 重连 `3s` / `WELCOME` `3s` | 快速失败避免单次黑洞连接耗尽 Hazel 超时窗口 |
+| 客户端 `ResumeTimeoutSeconds` | `30s` | 断线重连总超时上限（可配置 `5~120s`，使用单调时钟计时） |
+| 客户端重连退避 | `150ms → 300ms → 600ms → 1s → 2s` | 连续失败或短命振荡后的退避间隔 |
+
+> **关于游戏层超时边界**：Among Us（Hazel）自身默认可靠包超时约 `5s`、Ping 超时约 `9s`（`Sent 6 pings`）。`ResumeTimeoutSeconds = 30s` 与 `resume_grace_seconds = 45s` 是隧道层保留上限，而玩家对局能否真正“无感不断线”，取决于**断线检测 + 重连恢复总耗时**能否控制在 Hazel 超时（秒级）以内。
 
 ---
 

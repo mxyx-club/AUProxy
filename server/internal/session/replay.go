@@ -2,14 +2,16 @@ package session
 
 import (
 	"sync"
+	"time"
 
 	"github.com/auproxy/server/internal/protocol"
 )
 
 // ReplayItem stores a sequenced UDP datagram awaiting peer acknowledgment.
 type ReplayItem struct {
-	Seq     uint32
-	Payload []byte
+	Seq      uint32
+	Payload  []byte
+	pushedAt time.Time
 }
 
 // ReplayBuffer stores outbound sequenced frames in a fixed-capacity circular ring
@@ -33,7 +35,7 @@ type ReplayBuffer struct {
 // NewReplayBuffer constructs a bounded ring-based replay buffer starting sequence numbers at 1.
 func NewReplayBuffer(maxFrames, maxBytes int) *ReplayBuffer {
 	if maxFrames <= 0 {
-		maxFrames = 512
+		maxFrames = 1024
 	}
 	if maxBytes <= 0 {
 		maxBytes = 512 * 1024
@@ -49,13 +51,21 @@ func NewReplayBuffer(maxFrames, maxBytes int) *ReplayBuffer {
 // Push copies payload, assigns the next monotonic sequence number, and evicts
 // oldest entries if frame count or byte bounds are exceeded.
 func (b *ReplayBuffer) Push(payload []byte) uint32 {
+	seq, _, _ := b.PushWithStats(payload)
+	return seq
+}
+
+// PushWithStats pushes payload and returns the assigned sequence number together
+// with the cumulative eviction count and highest evicted sequence under one lock.
+func (b *ReplayBuffer) PushWithStats(payload []byte) (seq uint32, evicted uint64, maxEvicted uint32) {
 	cp := make([]byte, len(payload))
 	copy(cp, payload)
+	now := time.Now()
 
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	seq := b.nextSeq
+	seq = b.nextSeq
 	b.nextSeq++
 	if b.nextSeq == 0 {
 		// Defensive guard against seq == 0 (invalid per wire protocol); single-session seqs are 1..2^32-1 (wraparound not supported).
@@ -67,14 +77,29 @@ func (b *ReplayBuffer) Push(payload []byte) uint32 {
 	}
 
 	tail := (b.head + b.count) % len(b.ring)
-	b.ring[tail] = ReplayItem{Seq: seq, Payload: cp}
+	b.ring[tail] = ReplayItem{Seq: seq, Payload: cp, pushedAt: now}
 	b.count++
 	b.curBytes += len(cp)
 
 	for b.count > 1 && b.curBytes > b.maxBytes {
 		b.evictHeadLocked()
 	}
-	return seq
+	return seq, b.evicted, b.maxEvictedSeq
+}
+
+// IsCongested reports whether unacknowledged reliable frames indicate sustained
+// transport congestion (either frame count or byte count meets threshold AND the
+// oldest unacknowledged frame has been waiting for at least minAge).
+func (b *ReplayBuffer) IsCongested(minFrames, minBytes int, minAge time.Duration) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.count == 0 {
+		return false
+	}
+	if b.count < minFrames && b.curBytes < minBytes {
+		return false
+	}
+	return time.Since(b.ring[b.head].pushedAt) >= minAge
 }
 
 // Ack discards all buffered frames with Seq <= ackSeq.
@@ -305,12 +330,17 @@ func ReleaseUnreliableBuffer(buf []byte) {
 	unreliableBufPool.Put(&full)
 }
 
+type unreliableEntry struct {
+	payload    []byte
+	enqueuedAt time.Time
+}
+
 // UnreliableQueue is a fixed-capacity circular FIFO ring queue for Hazel 0x00 unreliable datagrams.
 // When full, it evicts the oldest datagram to preserve the newest game state.
 type UnreliableQueue struct {
 	mu      sync.Mutex
 	maxSize int
-	ring    [][]byte
+	ring    []unreliableEntry
 	head    int
 	count   int
 	dropped uint64
@@ -323,7 +353,7 @@ func NewUnreliableQueue(maxSize int) *UnreliableQueue {
 	}
 	return &UnreliableQueue{
 		maxSize: maxSize,
-		ring:    make([][]byte, maxSize),
+		ring:    make([]unreliableEntry, maxSize),
 	}
 }
 
@@ -332,14 +362,15 @@ func NewUnreliableQueue(maxSize int) *UnreliableQueue {
 func (q *UnreliableQueue) Enqueue(payload []byte) bool {
 	cp := getUnreliableBuf(len(payload))
 	copy(cp, payload)
+	now := time.Now()
 
 	var evictedBuf []byte
 	evicted := false
 
 	q.mu.Lock()
 	if q.count >= q.maxSize {
-		evictedBuf = q.ring[q.head]
-		q.ring[q.head] = nil
+		evictedBuf = q.ring[q.head].payload
+		q.ring[q.head] = unreliableEntry{}
 		q.head++
 		if q.head == len(q.ring) {
 			q.head = 0
@@ -350,7 +381,7 @@ func (q *UnreliableQueue) Enqueue(payload []byte) bool {
 	}
 
 	tail := (q.head + q.count) % len(q.ring)
-	q.ring[tail] = cp
+	q.ring[tail] = unreliableEntry{payload: cp, enqueuedAt: now}
 	q.count++
 	q.mu.Unlock()
 
@@ -363,20 +394,45 @@ func (q *UnreliableQueue) Enqueue(payload []byte) bool {
 // TryDequeue pops the oldest queued datagram if available.
 // Callers may invoke ReleaseUnreliableBuffer once finished with the returned slice.
 func (q *UnreliableQueue) TryDequeue() ([]byte, bool) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
+	p, _, ok := q.TryDequeueFresh(0)
+	return p, ok
+}
 
-	if q.count == 0 {
-		return nil, false
+// TryDequeueFresh pops the oldest queued datagram whose age does not exceed ttl
+// (when ttl > 0), discarding and releasing any stale packets ahead of it.
+func (q *UnreliableQueue) TryDequeueFresh(ttl time.Duration) (payload []byte, expiredDropped int, ok bool) {
+	var expiredBufs [][]byte
+
+	q.mu.Lock()
+	now := time.Now()
+	for q.count > 0 {
+		entry := q.ring[q.head]
+		q.ring[q.head] = unreliableEntry{}
+		q.head++
+		if q.head == len(q.ring) {
+			q.head = 0
+		}
+		q.count--
+
+		if ttl > 0 && now.Sub(entry.enqueuedAt) > ttl {
+			expiredBufs = append(expiredBufs, entry.payload)
+			q.dropped++
+			expiredDropped++
+			continue
+		}
+
+		q.mu.Unlock()
+		for _, buf := range expiredBufs {
+			ReleaseUnreliableBuffer(buf)
+		}
+		return entry.payload, expiredDropped, true
 	}
-	item := q.ring[q.head]
-	q.ring[q.head] = nil
-	q.head++
-	if q.head == len(q.ring) {
-		q.head = 0
+	q.mu.Unlock()
+
+	for _, buf := range expiredBufs {
+		ReleaseUnreliableBuffer(buf)
 	}
-	q.count--
-	return item, true
+	return nil, expiredDropped, false
 }
 
 // Clear drops all queued unreliable packets and counts them as dropped.
@@ -391,9 +447,9 @@ func (q *UnreliableQueue) Clear() int {
 	toRelease := make([][]byte, 0, n)
 	idx := q.head
 	for i := 0; i < q.count; i++ {
-		if q.ring[idx] != nil {
-			toRelease = append(toRelease, q.ring[idx])
-			q.ring[idx] = nil
+		if q.ring[idx].payload != nil {
+			toRelease = append(toRelease, q.ring[idx].payload)
+			q.ring[idx] = unreliableEntry{}
 		}
 		idx++
 		if idx == len(q.ring) {

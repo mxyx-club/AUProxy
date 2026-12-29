@@ -55,7 +55,8 @@ Impostor（Hazel/UDP）依赖玩家的 **UDP 源端口** 维护会话状态。�
 
 AUProxy 的解决方案：
 - **一对一独占 Socket**：Go 服务端 `session.Manager` 为每个合法会话（`sid`）单独执行 `net.DialUDP("udp", nil, resolved)`，保持玩家与 Impostor 之间独立的五元组。
-- **宽限期保留会话（Resume Grace Window）**：当客户端因 Wi-Fi 切换或网络闪断导致 WebSocket 异常断开（未发送 `CLOSE` 帧）时，服务端调用 `detachWS` 而非立即关闭 UDP Socket，并在 `resume_grace_seconds`（默认 `45s`，高于客户端默认 `30s` `ResumeTimeoutSeconds`）内保留该会话与有序重放缓冲区。宽限回调捕获 `detachedGen`，仅在会话仍处于 detached 且代际未变化时才关闭，避免竞态误杀刚恢复的连接。
+- **宽限期保留会话（Resume Grace Window）与快速断线感知**：当客户端因 Wi-Fi 切换或网络闪断导致 WebSocket 异常断开（未发送 `CLOSE` 帧）时，服务端调用 `detachWS` 而非立即关闭 UDP Socket，并在 `resume_grace_seconds`（默认 `45s`；从未收到过客户端上行流量的空连接上限缩至 `5s`，防止僵尸连接占满配额）内保留该会话与有序重放缓冲区。宽限回调捕获 `detachedGen`，仅在会话仍处于 detached 且代际未变化时才关闭。客户端结合 `2s` 空闲保活、`6s` 看门狗、`3s` 写卡死检测以及 `NetworkChange.NetworkAddressChanged` 网卡变更事件，尽可能在 Hazel 自身超时（可靠包约 `5s` / Ping 约 `9s`）前完成重连恢复。
+- **优雅排空与停机通知**：服务端支持可选 `shutdown_drain_seconds` 优雅排空（排空期拒绝新建会话返回 `503`、允许既有会话继续与恢复，`/healthz` 返回 `status="draining"`）；强制停机时并发向全部活跃会话发送 `CLOSE(reason=4)`，客户端收到 `CLOSE(reason=4)` 或在 `resume=1` 重连遇到 `503` 时均立即失败退出，避免空等 `30s`。
 - **双向序列号补发、先投递再 ACK、连续性校验与严格代际守卫**：
   - 客户端与服务端各自维护单调递增的有序帧序号（从 `1` 开始），且**均在本地/上游 UDP 写入成功后才提交序号并推进 ACK**（客户端写入失败或 `NoGameEndpoint` 时均触发重连重放，确保 `last_ack` 停在失败帧前）。
   - 客户端重连时显式附带 `resume=1`：若会话已不存在或宽限期过期，服务端直接返回 `410 Gone`（竞态升级后返回 `CLOSE(reason=3)`），绝不新建孤儿会话，即使 `last_ack=0` 也不会被误判。
@@ -73,10 +74,10 @@ AUProxy 的解决方案：
 
 | 首字节 | 语义 | AUProxy 处理 |
 | --- | --- | --- |
-| `0x00` | Hazel `SendOption.None`（不可靠高频位置/状态包） | 封装为 `DataUnreliable (0x02)`；不进重放缓冲；WS 断开时直接丢弃；队列满时**淘汰最旧帧、保留最新位置** |
-| 非 `0x00`（含 `0x01`、`0x08`~`0x0C`、`0x14`~`0x17` DTLS） | 可靠消息、握手、Ping/Ack、DTLS 记录 | 封装为 `DataSequenced (0x01)`；进入有界 `ReplayBuffer`；始终**高于不可靠包优先发送**；断线重连后按序补发 |
+| `0x00` | Hazel `SendOption.None`（不可靠高频位置/状态包） | 封装为 `DataUnreliable (0x02)`；不进重放缓冲；WS 断开或拥塞时（未确认可靠帧 `>= 16` 或 `>= 16 KB` 且滞留 `>= 250ms`）直接丢弃；队列满时**淘汰最旧帧、保留最新位置**；出队超过 TTL（默认 `200ms`）自动过期丢弃 |
+| 非 `0x00`（含 `0x01`、`0x08`~`0x0C`、`0x14`~`0x17` DTLS） | 可靠消息、握手、Ping/Ack、DTLS 记录 | 封装为 `DataSequenced (0x01)`；进入有界 `ReplayBuffer`（默认 `1024 帧 / 512 KB`）；始终**高于不可靠包优先发送**；断线重连后按序补发 |
 
-该策略避免了弱网恢复瞬间的“旧位置瞬移回放”，同时在重放缓冲容量内（默认 512 帧 / 512 KB）确保会议投票、击杀、任务完成与连接保活等可靠事件零丢失；若断流或拥塞超出容量导致无法完整补发，双端会主动发送 `CLOSE(reason=2)` 并终止会话，而非静默丢帧。
+该策略配合服务端 `TCP_NOTSENT_LOWAT=16384` 与 `SO_SNDBUF=32KB` 背压控制，避免弱网拥塞时内核缓冲膨胀与恢复瞬间的“旧位置瞬移回放”；同时在重放缓冲容量内（默认 `1024 帧 / 512 KB`）确保会议投票、击杀、任务完成与连接保活等可靠事件零丢失；若断流或拥塞超出容量导致无法完整补发，双端会主动发送 `CLOSE(reason=2)` 并终止会话，而非静默丢帧。
 
 ---
 
@@ -102,8 +103,7 @@ AUProxy 的解决方案：
 - **Deadline 节流刷新**：`wsReaderLoop` 与 `wsWriterLoop` 按 `clamp(timeout/4或5, 100ms, 2s)` 节流调用 `SetReadDeadline` / `SetWriteDeadline`，大幅降低高并发下 Go netpoller 定时器堆抖动与系统调用开销。
 - **ACK 捎带顺序与 UDP 缓冲调大**：与客户端一致先发不可靠包捎带 ACK 再发独立 ACK；每玩家 UDP Socket 读写缓冲调大至 `256 KB`。
 
-### 后续可选演进（第二批弱网专项）
+### 后续可选演进
 
-- 内核层：在 `/etc/sysctl.d/99-auproxy-bbr.conf` 增加 `net.ipv4.tcp_notsent_lowat = 16384`，抑制本机 Nginx 与公网 TCP 缓冲膨胀（Bufferbloat）。
-- 应用层：在 `wsWriterLoop` 中基于 `replayBuf` 未确认（in-flight）帧数/字节数实施拥塞感知丢包。
-- 传输层：独立非复用端口场景下可选直连 TLS 监听（省去 Nginx 回环转发），或引入向后兼容的微合包（Micro-batching）帧类型。
+- 应用层：经真机抓包验证后，可选评估在关闭 DTLS 时对未确认窗口内的 Hazel `0x01` 重复重传包去重，以及引入向后兼容的微合包（Micro-batching）帧类型。
+- 传输层：独立非复用端口场景下可选直连 TLS 监听（省去 Nginx 回环转发）。

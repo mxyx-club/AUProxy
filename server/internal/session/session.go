@@ -19,8 +19,13 @@ import (
 const (
 	ackBatchThreshold           = 8
 	udpSocketBufBytes           = 256 * 1024
+	unverifiedGraceMax          = 5 * time.Second
+	congestionMinFrames         = 16
+	congestionMinBytes          = 16 * 1024
+	congestionMinAge            = 250 * time.Millisecond
 	CloseReasonResumeIncomplete = protocol.CloseReasonResumeIncomplete
 	CloseReasonSessionMismatch  = protocol.CloseReasonSessionMismatch
+	CloseReasonServerShutdown   = protocol.CloseReasonServerShutdown
 )
 
 var (
@@ -66,12 +71,14 @@ type Session struct {
 	closeFrameMsg     string
 
 	// Lock-free hot-path state.
-	wsAttached        atomic.Bool
-	c2sLastSeq        atomic.Uint32
-	unackedC2S        atomic.Int32
-	needsAck          atomic.Bool
-	droppedUnreliable atomic.Uint64
-	udpStarted        atomic.Bool
+	wsAttached            atomic.Bool
+	c2sLastSeq            atomic.Uint32
+	unackedC2S            atomic.Int32
+	needsAck              atomic.Bool
+	droppedUnreliable     atomic.Uint64
+	udpStarted            atomic.Bool
+	hasClientTraffic      atomic.Bool
+	closeFramePendingFlag atomic.Bool
 }
 
 // NewSession resolves udpAddr with a bounded timeout and creates a session bound
@@ -289,6 +296,7 @@ func (s *Session) AttachWS(ws *websocket.Conn, clientLastAck uint32, clientIP st
 	s.closeFramePending = false
 	s.closeFrameReason = 0
 	s.closeFrameMsg = ""
+	s.closeFramePendingFlag.Store(false)
 	s.ownerIP = clientIP
 	s.wsAttached.Store(true)
 	s.needsAck.Store(false)
@@ -358,6 +366,7 @@ func (s *Session) beginCloseLocked(reason string) closeCleanup {
 	s.closeFramePending = false
 	s.closeFrameReason = 0
 	s.closeFrameMsg = ""
+	s.closeFramePendingFlag.Store(false)
 	if s.graceTimer != nil {
 		s.graceTimer.Stop()
 		s.graceTimer = nil
@@ -397,6 +406,9 @@ func (s *Session) finishClose(c closeCleanup) {
 }
 
 func (s *Session) pendingCloseFrame(gen uint64) (byte, string, bool) {
+	if !s.closeFramePendingFlag.Load() {
+		return 0, "", false
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed || s.connGen != gen || !s.closeFramePending {
@@ -420,9 +432,41 @@ func (s *Session) requestCloseWithFrame(gen uint64, reason byte, msg string) boo
 	s.closeFramePending = true
 	s.closeFrameReason = reason
 	s.closeFrameMsg = msg
+	s.closeFramePendingFlag.Store(true)
 	s.mu.Unlock()
 	s.signalWriter()
 	return true
+}
+
+// CloseWithFrame asks the active single-writer loop to emit a protocol CLOSE frame
+// before tearing down the session, falling back to immediate Close after waitTimeout.
+func (s *Session) CloseWithFrame(reason byte, msg string, waitTimeout time.Duration) {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	if s.activeConn == nil {
+		cleanup := s.beginCloseLocked(msg)
+		s.mu.Unlock()
+		s.finishClose(cleanup)
+		return
+	}
+	s.closeFramePending = true
+	s.closeFrameReason = reason
+	s.closeFrameMsg = msg
+	s.closeFramePendingFlag.Store(true)
+	s.mu.Unlock()
+	s.signalWriter()
+
+	if waitTimeout <= 0 {
+		waitTimeout = 500 * time.Millisecond
+	}
+	select {
+	case <-s.done:
+	case <-time.After(waitTimeout):
+		s.Close(msg)
+	}
 }
 
 func (s *Session) closeInternal(reason string, guard func() bool) bool {
@@ -455,7 +499,7 @@ func (s *Session) detachWS(gen uint64, ws *websocket.Conn, cause error) {
 		s.droppedUnreliable.Add(uint64(cleared))
 	}
 
-	grace := time.Duration(s.cfg.ResumeGraceSeconds) * time.Second
+	grace := s.detachGraceDuration()
 	if s.graceTimer != nil {
 		s.graceTimer.Stop()
 	}
@@ -483,6 +527,7 @@ func (s *Session) detachWS(gen uint64, ws *websocket.Conn, cause error) {
 
 func (s *Session) udpReadLoop() {
 	buf := make([]byte, protocol.MaxUdpPayloadSize+1)
+	var lastLoggedEvicted uint64
 	for {
 		n, err := s.udpConn.Read(buf)
 		if err != nil {
@@ -506,7 +551,7 @@ func (s *Session) udpReadLoop() {
 
 		payload := buf[:n]
 		if s.cfg.DropUnreliableOnCongestion && protocol.IsHazelUnreliable(payload) {
-			if !s.wsAttached.Load() {
+			if !s.wsAttached.Load() || s.replayBuf.IsCongested(congestionMinFrames, congestionMinBytes, congestionMinAge) {
 				s.droppedUnreliable.Add(1)
 				continue
 			}
@@ -518,12 +563,13 @@ func (s *Session) udpReadLoop() {
 		}
 
 		// Sequenced packet: always retain in replay buffer (including during WS outage).
-		evictedBefore := s.replayBuf.Evicted()
-		s.replayBuf.Push(payload)
-		evictedAfter := s.replayBuf.Evicted()
-		if evictedAfter > evictedBefore && (evictedBefore == 0 || evictedAfter%64 == 0) && s.logger != nil {
-			s.logger.Printf("[!] replay buffer overflow: sid=%s node=%s evicted=%d max_evicted_seq=%d",
-				shortID(s.ID), s.NodeName, evictedAfter, s.replayBuf.MaxEvictedSeq())
+		_, evictedAfter, maxEvicted := s.replayBuf.PushWithStats(payload)
+		if evictedAfter > lastLoggedEvicted && (lastLoggedEvicted == 0 || evictedAfter-lastLoggedEvicted >= 64) {
+			lastLoggedEvicted = evictedAfter
+			if s.logger != nil {
+				s.logger.Printf("[!] replay buffer overflow: sid=%s node=%s evicted=%d max_evicted_seq=%d",
+					shortID(s.ID), s.NodeName, evictedAfter, maxEvicted)
+			}
 		}
 		s.signalWriter()
 	}
@@ -540,6 +586,7 @@ func (s *Session) wsWriterLoop(
 	writeTimeout := time.Duration(s.cfg.WriteTimeoutSeconds) * time.Second
 	writeDeadlineRefresh := clampDuration(writeTimeout/5, 100*time.Millisecond, 2*time.Second)
 	keepalive := time.Duration(s.cfg.IdleKeepaliveSeconds) * time.Second
+	unreliableTTL := time.Duration(s.cfg.UnreliableTTLMs) * time.Millisecond
 
 	var writeBuf [protocol.MaxWsFrameSize]byte
 	pending := make([]ReplayItem, 0, 16)
@@ -593,8 +640,24 @@ func (s *Session) wsWriterLoop(
 	}
 
 	sentCursor := effectiveAck
-	ticker := time.NewTicker(keepalive)
-	defer ticker.Stop()
+	lastSend := time.Now()
+	idleTimer := time.NewTimer(keepalive)
+	defer idleTimer.Stop()
+
+	sendIdleKeepalive := func() bool {
+		ack := s.takeAckState()
+		refreshWriteDeadline()
+		if err := s.writeAckInto(ws, writeBuf[:], ack); err != nil {
+			handleWriteErr(err)
+			return false
+		}
+		if err := ws.WriteControl(websocket.PingMessage, nil, time.Now().Add(writeTimeout)); err != nil {
+			handleWriteErr(err)
+			return false
+		}
+		lastSend = time.Now()
+		return true
+	}
 
 	for {
 		if reason, msg, closing := s.pendingCloseFrame(gen); closing {
@@ -645,12 +708,17 @@ func (s *Session) wsWriterLoop(
 					return
 				}
 				sentCursor = item.Seq
+				lastSend = time.Now()
 			}
 			continue
 		}
 
-		// 3. Forward unreliable 0x00 packets before standalone ACK so the ACK is piggybacked.
-		if payload, ok := s.unreliableQueue.TryDequeue(); ok {
+		// 3. Forward fresh unreliable 0x00 packets before standalone ACK so the ACK is piggybacked.
+		payload, expired, ok := s.unreliableQueue.TryDequeueFresh(unreliableTTL)
+		if expired > 0 {
+			s.droppedUnreliable.Add(uint64(expired))
+		}
+		if ok {
 			ack := s.takeAckState()
 			n, encErr := protocol.EncodeTo(writeBuf[:], protocol.Frame{
 				Type:    protocol.TypeDataUnreliable,
@@ -667,6 +735,7 @@ func (s *Session) wsWriterLoop(
 				handleWriteErr(wErr)
 				return
 			}
+			lastSend = time.Now()
 			continue
 		}
 
@@ -677,23 +746,35 @@ func (s *Session) wsWriterLoop(
 				handleWriteErr(err)
 				return
 			}
+			lastSend = time.Now()
 			continue
 		}
 
-		// 5. Wait for new outbound work, keepalive tick, or detachment.
+		// 5. Wait for new outbound work, true idle keepalive expiration, or detachment.
+		remaining := keepalive - time.Since(lastSend)
+		if remaining <= 0 {
+			if !sendIdleKeepalive() {
+				return
+			}
+			continue
+		}
+		if !idleTimer.Stop() {
+			select {
+			case <-idleTimer.C:
+			default:
+			}
+		}
+		idleTimer.Reset(remaining)
+
 		select {
 		case <-stopCh:
 			return
 		case <-s.writeWake:
-		case <-ticker.C:
-			ack := s.takeAckState()
-			refreshWriteDeadline()
-			if err := s.writeAckInto(ws, writeBuf[:], ack); err != nil {
-				handleWriteErr(err)
-				return
+		case <-idleTimer.C:
+			if time.Since(lastSend) < keepalive {
+				continue
 			}
-			if err := ws.WriteControl(websocket.PingMessage, nil, time.Now().Add(writeTimeout)); err != nil {
-				handleWriteErr(err)
+			if !sendIdleKeepalive() {
 				return
 			}
 		}
@@ -784,6 +865,7 @@ func (s *Session) wsReaderLoop(gen uint64, ws *websocket.Conn, stopCh <-chan str
 				s.closeIfGen(gen, "udp write error: "+wErr.Error())
 				return
 			}
+			s.hasClientTraffic.Store(true)
 			wake := s.commitClientSeq(frame.Seq)
 			s.ingressMu.Unlock()
 			if wake {
@@ -802,6 +884,7 @@ func (s *Session) wsReaderLoop(gen uint64, ws *websocket.Conn, stopCh <-chan str
 				s.closeIfGen(gen, "udp write error: "+wErr.Error())
 				return
 			}
+			s.hasClientTraffic.Store(true)
 			s.ingressMu.Unlock()
 
 		case protocol.TypeAck:
@@ -929,6 +1012,14 @@ func (s *Session) signalWriter() {
 	case s.writeWake <- struct{}{}:
 	default:
 	}
+}
+
+func (s *Session) detachGraceDuration() time.Duration {
+	grace := time.Duration(s.cfg.ResumeGraceSeconds) * time.Second
+	if !s.hasClientTraffic.Load() && grace > unverifiedGraceMax {
+		return unverifiedGraceMax
+	}
+	return grace
 }
 
 func nextSeq(cur uint32) uint32 {

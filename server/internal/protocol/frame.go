@@ -22,6 +22,7 @@ const (
 	CloseReasonNormal           byte = 0
 	CloseReasonResumeIncomplete byte = 2
 	CloseReasonSessionMismatch  byte = 3
+	CloseReasonServerShutdown   byte = 4
 
 	MaxUdpPayloadSize = 2048
 	MaxWsFrameSize    = 2064

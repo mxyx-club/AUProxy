@@ -78,6 +78,38 @@ func TestValidateChecksPathsAndKeepalive(t *testing.T) {
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("expected nested valid static paths to pass, got %v", err)
 	}
+
+	// Verify updated production defaults and bounds.
+	def := Default()
+	if def.IdleKeepaliveSeconds != 2 || def.ReadTimeoutSeconds != 10 || def.MaxSessionsPerIP != 32 ||
+		def.ReplayMaxFrames != 1024 || def.UnreliableTTLMs != 200 || def.ShutdownDrainSeconds != 0 {
+		t.Fatalf("unexpected defaults: %+v", def)
+	}
+
+	cfg = Default()
+	cfg.UnreliableTTLMs = -1
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected error for negative unreliable_ttl_ms")
+	}
+
+	cfg = Default()
+	cfg.ShutdownDrainSeconds = -1
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected error for negative shutdown_drain_seconds")
+	}
+}
+
+func TestResolveUDPAddrWithTimeoutPrefersIPv4ForLocalhost(t *testing.T) {
+	addr, err := ResolveUDPAddrWithTimeout("localhost:22023", 0)
+	if err != nil {
+		t.Fatalf("resolve localhost: %v", err)
+	}
+	if addr.Port != 22023 {
+		t.Fatalf("expected port 22023, got %d", addr.Port)
+	}
+	if addr.IP.To4() == nil {
+		t.Fatalf("expected IPv4 preference for localhost, got %v", addr.IP)
+	}
 }
 
 func TestTrustedProxyCIDRsAndDefaultLoopbackOnly(t *testing.T) {

@@ -2,6 +2,7 @@ package relay
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -952,5 +953,114 @@ func TestRelayRejectsNewConnectionsWhenDraining(t *testing.T) {
 	})
 	if err == nil || resp == nil || resp.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("expected 503 Service Unavailable when draining, got err=%v resp=%v", err, resp)
+	}
+}
+
+func TestRelayCloseAllSendsServerShutdownCloseFrame(t *testing.T) {
+	_, udpAddr := startFakeUDPServer(t)
+	cfg := config.Default()
+	cfg.Nodes = map[string]string{"default": udpAddr}
+
+	srv := NewServer(cfg, log.New(io.Discard, "", 0))
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	ws, _, err := dialWS(t, ts.URL, "/ws-tunnel?node=default&sid=d234567890abcdef1234567890abcdef", http.Header{
+		"X-Session-Secret":   {"3edcba0987654321fedcba0987654321"},
+		"X-Protocol-Version": {"1"},
+	})
+	if err != nil {
+		t.Fatalf("dial ws: %v", err)
+	}
+	defer ws.Close()
+	_ = readFrame(t, ws, 2*time.Second)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		srv.CloseAll()
+	}()
+
+	fr := readFrame(t, ws, 2*time.Second)
+	if fr.Type != protocol.TypeClose || fr.Reason != protocol.CloseReasonServerShutdown {
+		t.Fatalf("expected CLOSE(reason=%d) on CloseAll, got %+v", protocol.CloseReasonServerShutdown, fr)
+	}
+	<-done
+}
+
+func TestRelayDrainingAllowsExistingResumeRejectsNewAndReportsHealth(t *testing.T) {
+	udpSrv, udpAddr := startFakeUDPServer(t)
+	cfg := config.Default()
+	cfg.Nodes = map[string]string{"default": udpAddr}
+	cfg.ResumeGraceSeconds = 5
+
+	srv := NewServer(cfg, log.New(io.Discard, "", 0))
+	defer srv.CloseAll()
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	sid := "e234567890abcdef1234567890abcdef"
+	sec := "2edcba0987654321fedcba0987654321"
+	headers := http.Header{
+		"X-Session-Secret":   {sec},
+		"X-Protocol-Version": {"1"},
+	}
+
+	ws1, _, err := dialWS(t, ts.URL, "/ws-tunnel?node=default&sid="+sid, headers)
+	if err != nil {
+		t.Fatalf("dial ws1: %v", err)
+	}
+	_ = readFrame(t, ws1, 2*time.Second)
+	writeFrame(t, ws1, protocol.Frame{Type: protocol.TypeDataSequenced, Seq: 1, Ack: 0, Payload: []byte{0x08, 0x01}})
+	buf := make([]byte, 256)
+	_ = udpSrv.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, _, err := udpSrv.ReadFromUDP(buf); err != nil {
+		t.Fatalf("udp read: %v", err)
+	}
+
+	srv.StartDraining()
+
+	// /healthz reports status="draining" and draining=true with HTTP 200.
+	r, err := http.Get(ts.URL + "/healthz")
+	if err != nil || r.StatusCode != http.StatusOK {
+		t.Fatalf("healthz failed: err=%v resp=%v", err, r)
+	}
+	var h session.HealthSnapshot
+	_ = json.NewDecoder(r.Body).Decode(&h)
+	_ = r.Body.Close()
+	if h.Status != "draining" || !h.Draining || h.ActiveSessions != 1 {
+		t.Fatalf("unexpected draining healthz: %+v", h)
+	}
+
+	// New session is rejected with 503.
+	_, respNew, err := dialWS(t, ts.URL, "/ws-tunnel?node=default&sid=f234567890abcdef1234567890abcdef", headers)
+	if err == nil || respNew == nil || respNew.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 for new session during drain, got err=%v resp=%v", err, respNew)
+	}
+
+	// Existing session can still reconnect seamlessly during drain.
+	_ = ws1.UnderlyingConn().Close()
+	time.Sleep(60 * time.Millisecond)
+
+	ws2, _, err := dialWS(t, ts.URL, "/ws-tunnel?node=default&sid="+sid+"&last_ack=0&resume=1", headers)
+	if err != nil {
+		t.Fatalf("expected existing session resume to succeed during drain, got %v", err)
+	}
+	defer ws2.Close()
+	w2 := readFrame(t, ws2, 2*time.Second)
+	if w2.Type != protocol.TypeWelcome || (w2.Flags&protocol.WelcomeFlagResumed) == 0 {
+		t.Fatalf("expected resumed WELCOME during drain, got %+v", w2)
+	}
+
+	drainedCh := make(chan bool, 1)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	go func() {
+		drainedCh <- srv.WaitDrained(ctx)
+	}()
+
+	writeFrame(t, ws2, protocol.Frame{Type: protocol.TypeClose, Reason: 0})
+	if !<-drainedCh {
+		t.Fatal("expected WaitDrained to complete immediately after client CLOSE")
 	}
 }

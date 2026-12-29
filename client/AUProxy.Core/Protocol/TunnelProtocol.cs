@@ -47,6 +47,7 @@ public static class TunnelProtocol
     public const byte CloseReasonNormal = 0;
     public const byte CloseReasonResumeIncomplete = 2;
     public const byte CloseReasonSessionMismatch = 3;
+    public const byte CloseReasonServerShutdown = 4;
 
     public const int MaxUdpPayloadSize = 2048;
     public const int MaxWsFrameSize = 2064;

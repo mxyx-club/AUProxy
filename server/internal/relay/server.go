@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -50,6 +51,16 @@ func NewServer(cfg *config.Config, logger *log.Logger) *Server {
 // ServeHTTP implements http.Handler.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mux.ServeHTTP(w, r)
+}
+
+// StartDraining rejects new sessions while allowing existing sessions to continue/resume.
+func (s *Server) StartDraining() {
+	s.manager.StartDraining()
+}
+
+// WaitDrained waits until all active sessions finish or ctx expires.
+func (s *Server) WaitDrained(ctx context.Context) bool {
+	return s.manager.WaitDrained(ctx)
 }
 
 // CloseAll shuts down all active relay sessions cleanly.
@@ -126,10 +137,8 @@ func (s *Server) handleTunnel(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	// Guarantee TCP_NODELAY on the underlying TCP socket (if not wrapped).
-	if tc, ok := ws.UnderlyingConn().(*net.TCPConn); ok {
-		_ = tc.SetNoDelay(true)
-	}
+	// Disable Nagle and cap TCP send buffering / TCP_NOTSENT_LOWAT for low latency.
+	tuneWebSocketTCPConn(ws.UnderlyingConn())
 
 	sess, resumed, err := s.manager.AcquireOrResume(sid, secret, nodeName, udpAddr, clientIP, resumeOnly)
 	if err != nil {

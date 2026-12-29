@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Net;
+using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Net.WebSockets;
 using System.Security.Cryptography;
@@ -28,13 +29,17 @@ public sealed class LocalUdpWssBridge : IDisposable
     private const int AckBatchThreshold = 8;
     private const int UdpSocketBufferBytes = 256 * 1024;
     private const int SioUdpConnReset = -1744830452; // IOC_IN | IOC_VENDOR | 12 (Windows)
+    private const int CongestionMinFrames = 16;
+    private const int CongestionMinBytes = 16 * 1024;
+    private const long CongestionMinAgeMs = 250;
+    private const long NetworkChangeDebounceMs = 500;
     private static readonly TimeSpan[] DefaultReconnectBackoff =
     {
-        TimeSpan.FromMilliseconds(200),
-        TimeSpan.FromMilliseconds(500),
+        TimeSpan.FromMilliseconds(150),
+        TimeSpan.FromMilliseconds(300),
+        TimeSpan.FromMilliseconds(600),
         TimeSpan.FromSeconds(1),
         TimeSpan.FromSeconds(2),
-        TimeSpan.FromSeconds(3),
     };
 
     private readonly ResolvedRoute _route;
@@ -44,6 +49,7 @@ public sealed class LocalUdpWssBridge : IDisposable
     private readonly TimeSpan _idleKeepaliveInterval;
     private readonly TimeSpan _idleWatchdogTimeout;
     private readonly TimeSpan _welcomeTimeout;
+    private readonly long _unreliableTtlMs;
     private readonly TimeSpan[] _reconnectBackoff;
     private readonly IBridgeLogger _logger;
 
@@ -53,7 +59,9 @@ public sealed class LocalUdpWssBridge : IDisposable
     private int _signalPending;
 
     private readonly object _lifecycleLock = new();
+    private readonly object _activeConnLock = new();
     private CancellationTokenSource? _cts;
+    private CancellationTokenSource? _activeConnCts;
     private Task? _udpTask;
     private Task? _wsSupervisorTask;
     private UdpClient? _udp;
@@ -66,6 +74,8 @@ public sealed class LocalUdpWssBridge : IDisposable
     private string? _closeDetail;
     private int _disposing;
     private int _signalDisposed;
+    private int _networkChangeSubscribed;
+    private long _lastNetworkChangeTicks;
     private long _lastErrorPermanent;
     private long _lastLoggedEvicted;
     private long _sendInFlightSinceTicks;
@@ -97,12 +107,13 @@ public sealed class LocalUdpWssBridge : IDisposable
         string relayToken = "",
         bool dropUnreliableOnCongestion = true,
         int resumeTimeoutSeconds = 30,
-        int idleKeepaliveSeconds = 5,
-        int idleWatchdogSeconds = 15,
+        int idleKeepaliveSeconds = 2,
+        int idleWatchdogSeconds = 6,
         IBridgeLogger? logger = null,
         TimeSpan[]? reconnectBackoffOverride = null,
-        int replayMaxFrames = 512,
-        int replayMaxBytes = 512 * 1024)
+        int replayMaxFrames = 1024,
+        int replayMaxBytes = 512 * 1024,
+        int unreliableTtlMs = 200)
     {
         _route = route ?? throw new ArgumentNullException(nameof(route));
         _relayToken = relayToken ?? string.Empty;
@@ -110,7 +121,8 @@ public sealed class LocalUdpWssBridge : IDisposable
         _resumeTimeout = TimeSpan.FromSeconds(Math.Clamp(resumeTimeoutSeconds, 1, 120));
         _idleKeepaliveInterval = TimeSpan.FromSeconds(Math.Clamp(idleKeepaliveSeconds, 1, 30));
         _idleWatchdogTimeout = TimeSpan.FromSeconds(Math.Clamp(idleWatchdogSeconds, 2, 60));
-        _welcomeTimeout = TimeSpan.FromSeconds(5);
+        _welcomeTimeout = TimeSpan.FromSeconds(3);
+        _unreliableTtlMs = Math.Max(0, unreliableTtlMs);
         _reconnectBackoff = (reconnectBackoffOverride is { Length: > 0 }) ? reconnectBackoffOverride : DefaultReconnectBackoff;
         _logger = logger ?? NullBridgeLogger.Instance;
         _replayBuf = new ReplayBuffer(replayMaxFrames, replayMaxBytes);
@@ -161,8 +173,11 @@ public sealed class LocalUdpWssBridge : IDisposable
             Interlocked.Exchange(ref _droppedUnreliable, 0);
             Interlocked.Exchange(ref _receivedSequenced, 0);
             Interlocked.Exchange(ref _receivedUnreliable, 0);
+            Interlocked.Exchange(ref _lastNetworkChangeTicks, 0);
             Volatile.Write(ref _reconnectCount, 0);
             _gameEndpoint = null;
+
+            SubscribeNetworkAddressChanged();
 
             _udp = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
             ConfigureUdpSocket(_udp.Client);
@@ -195,7 +210,12 @@ public sealed class LocalUdpWssBridge : IDisposable
         var udp = _udp;
 
         if (cts == null && udp == null)
+        {
+            UnsubscribeNetworkAddressChanged();
             return;
+        }
+
+        UnsubscribeNetworkAddressChanged();
 
         if (sendClose && Volatile.Read(ref _wsAttached) == 1 && wsSupervisorTask != null)
         {
@@ -302,7 +322,8 @@ public sealed class LocalUdpWssBridge : IDisposable
 
                 if (_dropUnreliableOnCongestion && TunnelProtocol.IsHazelUnreliable(payloadSpan))
                 {
-                    if (Volatile.Read(ref _wsAttached) == 0)
+                    if (Volatile.Read(ref _wsAttached) == 0 ||
+                        _replayBuf.IsCongested(CongestionMinFrames, CongestionMinBytes, CongestionMinAgeMs))
                     {
                         Interlocked.Increment(ref _droppedUnreliable);
                         continue;
@@ -338,7 +359,11 @@ public sealed class LocalUdpWssBridge : IDisposable
         catch (Exception ex)
         {
             if (!ct.IsCancellationRequested)
-                _logger.Error($"[AUProxy] UDP receive loop error: {FormatExceptionChain(ex)}");
+            {
+                _logger.Error($"[AUProxy] UDP receive loop terminated unexpectedly: {FormatExceptionChain(ex)}");
+                SetState(BridgeState.Failed);
+                try { _cts?.Cancel(); } catch { }
+            }
         }
     }
 
@@ -346,10 +371,11 @@ public sealed class LocalUdpWssBridge : IDisposable
     {
         var attempt = 0;
         var everConnected = false;
-        DateTime? disconnectedSinceUtc = null;
+        long? disconnectedSinceTicks = null;
         uint lastSeqGapAt = 0;
         var consecutiveSeqGaps = 0;
-        var stableConnectionThreshold = TimeSpan.FromMilliseconds(Math.Min(5000, Math.Max(500, _resumeTimeout.TotalMilliseconds / 2)));
+        var resumeTimeoutMs = (long)_resumeTimeout.TotalMilliseconds;
+        var stableConnectionThresholdMs = Math.Min(5000L, Math.Max(500L, resumeTimeoutMs / 2));
 
         while (!ct.IsCancellationRequested &&
                Volatile.Read(ref _closingGracefully) == 0 &&
@@ -357,8 +383,8 @@ public sealed class LocalUdpWssBridge : IDisposable
         {
             if (everConnected)
             {
-                disconnectedSinceUtc ??= DateTime.UtcNow;
-                if (DateTime.UtcNow - disconnectedSinceUtc.Value >= _resumeTimeout)
+                disconnectedSinceTicks ??= Environment.TickCount64;
+                if (Environment.TickCount64 - disconnectedSinceTicks.Value >= resumeTimeoutMs)
                 {
                     _logger.Warn($"[AUProxy] Resume timeout ({_resumeTimeout.TotalSeconds:0}s) reached; stopping bridge.");
                     SetState(BridgeState.Failed);
@@ -385,15 +411,17 @@ public sealed class LocalUdpWssBridge : IDisposable
                 ws.Options.Proxy = null;
 
             var connectedThisAttempt = false;
-            DateTime connectedAtUtc = default;
+            long connectedAtTicks = 0;
             var seqDeliveredThisConn = 0;
             var postWelcomeActivity = 0;
             try
             {
-                var connectTimeoutSec = Math.Clamp(_resumeTimeout.TotalSeconds, 3, 10);
-                if (disconnectedSinceUtc.HasValue)
+                var connectTimeoutSec = everConnected
+                    ? Math.Clamp(_resumeTimeout.TotalSeconds, 1.5, 3)
+                    : Math.Clamp(_resumeTimeout.TotalSeconds, 2, 5);
+                if (disconnectedSinceTicks.HasValue)
                 {
-                    var remainingSec = (_resumeTimeout - (DateTime.UtcNow - disconnectedSinceUtc.Value)).TotalSeconds;
+                    var remainingSec = (resumeTimeoutMs - (Environment.TickCount64 - disconnectedSinceTicks.Value)) / 1000.0;
                     if (remainingSec <= 0)
                     {
                         _logger.Warn($"[AUProxy] Resume timeout ({_resumeTimeout.TotalSeconds:0}s) reached before reconnect attempt.");
@@ -425,7 +453,10 @@ public sealed class LocalUdpWssBridge : IDisposable
                 if (welcome.Value.Type == FrameType.Close)
                 {
                     var detail = welcome.Value.Payload.IsEmpty ? string.Empty : Encoding.UTF8.GetString(welcome.Value.Payload.Span);
-                    _logger.Error($"[AUProxy] Server rejected session/resume with CLOSE (reason={welcome.Value.Reason}, detail={detail}).");
+                    if (welcome.Value.Reason == TunnelProtocol.CloseReasonServerShutdown)
+                        _logger.Warn($"[AUProxy] Server is shutting down/restarting (CLOSE reason=4, detail={detail}).");
+                    else
+                        _logger.Error($"[AUProxy] Server rejected session/resume with CLOSE (reason={welcome.Value.Reason}, detail={detail}).");
                     Volatile.Write(ref _remoteClosed, 1);
                     _replayBuf.Clear();
                     _unreliableQueue.Clear();
@@ -486,7 +517,7 @@ public sealed class LocalUdpWssBridge : IDisposable
 
                 everConnected = true;
                 connectedThisAttempt = true;
-                connectedAtUtc = DateTime.UtcNow;
+                connectedAtTicks = Environment.TickCount64;
 
                 Volatile.Write(ref _wsAttached, 1);
                 Interlocked.Exchange(ref _sendInFlightSinceTicks, 0);
@@ -496,55 +527,69 @@ public sealed class LocalUdpWssBridge : IDisposable
                 _logger.Info($"[AUProxy] WSS {(isResumed ? "resumed" : "connected")}: sid={SessionId[..8]} node={_route.Node} peer_last_seq={peerLastSeq} local_last_ack={lastAck}");
 
                 using var connCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                lock (_activeConnLock)
+                    _activeConnCts = connCts;
+
                 var lastActivityTicks = Environment.TickCount64;
                 var seqGapDetected = 0;
 
-                var sendTask = WsSendLoopAsync(ws, sendBuf, pending, connCts.Token);
-                var recvTask = WsReceiveLoopAsync(
-                    ws,
-                    recvBuf,
-                    () => Interlocked.Exchange(ref lastActivityTicks, Environment.TickCount64),
-                    () => Volatile.Write(ref postWelcomeActivity, 1),
-                    () => Interlocked.Exchange(ref seqGapDetected, 1),
-                    () =>
-                    {
-                        Volatile.Write(ref seqDeliveredThisConn, 1);
-                        Volatile.Write(ref postWelcomeActivity, 1);
-                        Volatile.Write(ref lastSeqGapAt, 0);
-                        Volatile.Write(ref consecutiveSeqGaps, 0);
-                    },
-                    connCts.Token);
-                var watchdogTask = IdleWatchdogLoopAsync(() => Interlocked.Read(ref lastActivityTicks), connCts.Token);
-
-                var finished = await Task.WhenAny(sendTask, recvTask, watchdogTask).ConfigureAwait(false);
-
-                if (!ct.IsCancellationRequested &&
-                    Volatile.Read(ref _closingGracefully) == 0 &&
-                    Volatile.Read(ref _remoteClosed) == 0)
+                try
                 {
-                    var source = finished == sendTask ? "send loop" : finished == recvTask ? "receive loop" : "idle watchdog";
-                    if (finished.IsFaulted && finished.Exception != null)
+                    var sendTask = WsSendLoopAsync(ws, sendBuf, pending, connCts.Token);
+                    var recvTask = WsReceiveLoopAsync(
+                        ws,
+                        recvBuf,
+                        () => Interlocked.Exchange(ref lastActivityTicks, Environment.TickCount64),
+                        () => Volatile.Write(ref postWelcomeActivity, 1),
+                        () => Interlocked.Exchange(ref seqGapDetected, 1),
+                        () =>
+                        {
+                            Volatile.Write(ref seqDeliveredThisConn, 1);
+                            Volatile.Write(ref postWelcomeActivity, 1);
+                            Volatile.Write(ref lastSeqGapAt, 0);
+                            Volatile.Write(ref consecutiveSeqGaps, 0);
+                        },
+                        connCts.Token);
+                    var watchdogTask = IdleWatchdogLoopAsync(() => Interlocked.Read(ref lastActivityTicks), connCts.Token);
+
+                    var finished = await Task.WhenAny(sendTask, recvTask, watchdogTask).ConfigureAwait(false);
+
+                    if (!ct.IsCancellationRequested &&
+                        Volatile.Read(ref _closingGracefully) == 0 &&
+                        Volatile.Read(ref _remoteClosed) == 0)
                     {
-                        _logger.Warn($"[AUProxy] Active WSS {source} faulted: {FormatExceptionChain(finished.Exception)}");
+                        var source = finished == sendTask ? "send loop" : finished == recvTask ? "receive loop" : "idle watchdog";
+                        if (finished.IsFaulted && finished.Exception != null)
+                        {
+                            _logger.Warn($"[AUProxy] Active WSS {source} faulted: {FormatExceptionChain(finished.Exception)}");
+                        }
+                        else if (finished == recvTask && ws.CloseStatus.HasValue)
+                        {
+                            _logger.Warn($"[AUProxy] Active WSS closed by remote: CloseStatus={ws.CloseStatus} Description={ws.CloseStatusDescription}");
+                        }
+                        else if (finished == recvTask)
+                        {
+                            _logger.Warn("[AUProxy] Active WSS receive loop ended; reconnecting...");
+                        }
                     }
-                    else if (finished == recvTask && ws.CloseStatus.HasValue)
+
+                    Volatile.Write(ref _wsAttached, 0);
+                    Interlocked.Exchange(ref _sendInFlightSinceTicks, 0);
+                    _unreliableQueue.Clear();
+                    connCts.Cancel();
+
+                    try { await Task.WhenAll(sendTask, recvTask, watchdogTask).ConfigureAwait(false); }
+                    catch (OperationCanceledException) { }
+                    catch { }
+                }
+                finally
+                {
+                    lock (_activeConnLock)
                     {
-                        _logger.Warn($"[AUProxy] Active WSS closed by remote: CloseStatus={ws.CloseStatus} Description={ws.CloseStatusDescription}");
-                    }
-                    else if (finished == recvTask)
-                    {
-                        _logger.Warn("[AUProxy] Active WSS receive loop ended; reconnecting...");
+                        if (ReferenceEquals(_activeConnCts, connCts))
+                            _activeConnCts = null;
                     }
                 }
-
-                Volatile.Write(ref _wsAttached, 0);
-                Interlocked.Exchange(ref _sendInFlightSinceTicks, 0);
-                _unreliableQueue.Clear();
-                connCts.Cancel();
-
-                try { await Task.WhenAll(sendTask, recvTask, watchdogTask).ConfigureAwait(false); }
-                catch (OperationCanceledException) { }
-                catch { }
 
                 if (!ct.IsCancellationRequested &&
                     Volatile.Read(ref _closingGracefully) == 0 &&
@@ -591,7 +636,7 @@ public sealed class LocalUdpWssBridge : IDisposable
                 Volatile.Write(ref _wsAttached, 0);
                 _unreliableQueue.Clear();
 
-                if (IsPermanentHandshakeError(ex))
+                if (IsPermanentHandshakeError(ex, isReconnect: everConnected))
                 {
                     Interlocked.Exchange(ref _lastErrorPermanent, 1);
                     _logger.Error($"[AUProxy] Permanent WSS handshake error (endpoint={endpoint}, attempt={attempt + 1}): {FormatExceptionChain(ex)}");
@@ -602,8 +647,8 @@ public sealed class LocalUdpWssBridge : IDisposable
                 _logger.Warn($"[AUProxy] WSS {(everConnected ? "reconnect" : "connect")} attempt #{attempt + 1} failed (endpoint={endpoint}): {FormatExceptionChain(ex)}");
 
                 // Before initial connection succeeds, still retry up to _resumeTimeout so transient hiccups recover.
-                disconnectedSinceUtc ??= DateTime.UtcNow;
-                if (DateTime.UtcNow - disconnectedSinceUtc.Value >= _resumeTimeout)
+                disconnectedSinceTicks ??= Environment.TickCount64;
+                if (Environment.TickCount64 - disconnectedSinceTicks.Value >= resumeTimeoutMs)
                 {
                     _logger.Error($"[AUProxy] Unable to connect within {_resumeTimeout.TotalSeconds:0}s; stopping bridge.");
                     SetState(BridgeState.Failed);
@@ -616,34 +661,36 @@ public sealed class LocalUdpWssBridge : IDisposable
                 ct.IsCancellationRequested)
                 break;
 
+            var nowTicks = Environment.TickCount64;
             var stabilized = connectedThisAttempt &&
                 (Volatile.Read(ref seqDeliveredThisConn) != 0 ||
                  (Volatile.Read(ref postWelcomeActivity) != 0 &&
-                  (DateTime.UtcNow - connectedAtUtc) >= stableConnectionThreshold));
+                  nowTicks - connectedAtTicks >= stableConnectionThresholdMs));
 
             TimeSpan delay;
             if (stabilized)
             {
                 attempt = 0;
-                disconnectedSinceUtc = DateTime.UtcNow;
+                disconnectedSinceTicks = nowTicks;
                 delay = _reconnectBackoff[0];
             }
             else
             {
-                disconnectedSinceUtc ??= DateTime.UtcNow;
+                disconnectedSinceTicks ??= nowTicks;
                 delay = _reconnectBackoff[Math.Min(attempt, _reconnectBackoff.Length - 1)];
                 attempt++;
             }
 
-            if (disconnectedSinceUtc.HasValue)
+            if (disconnectedSinceTicks.HasValue)
             {
-                var remaining = _resumeTimeout - (DateTime.UtcNow - disconnectedSinceUtc.Value);
-                if (remaining <= TimeSpan.Zero)
+                var remainingMs = resumeTimeoutMs - (nowTicks - disconnectedSinceTicks.Value);
+                if (remainingMs <= 0)
                 {
                     _logger.Warn($"[AUProxy] Resume timeout ({_resumeTimeout.TotalSeconds:0}s) reached; stopping bridge.");
                     SetState(BridgeState.Failed);
                     break;
                 }
+                var remaining = TimeSpan.FromMilliseconds(remainingMs);
                 if (delay > remaining)
                     delay = remaining;
             }
@@ -741,8 +788,8 @@ public sealed class LocalUdpWssBridge : IDisposable
                 continue;
             }
 
-            // 2. Forward unreliable 0x00 packets before standalone ACK so the ACK is piggybacked.
-            if (_unreliableQueue.TryDequeuePooled(out var unrelBuf, out var unrelLen, out var pooled) && unrelBuf != null)
+            // 2. Forward fresh unreliable 0x00 packets before standalone ACK so the ACK is piggybacked.
+            if (_unreliableQueue.TryDequeuePooledFresh(_unreliableTtlMs, out var unrelBuf, out var unrelLen, out var pooled, out _) && unrelBuf != null)
             {
                 int frameLen;
                 try
@@ -863,6 +910,8 @@ public sealed class LocalUdpWssBridge : IDisposable
                 case FrameType.Close:
                     if (frame.Reason == TunnelProtocol.CloseReasonNormal)
                         _logger.Info("[AUProxy] Server sent normal CLOSE frame (reason=0).");
+                    else if (frame.Reason == TunnelProtocol.CloseReasonServerShutdown)
+                        _logger.Warn("[AUProxy] Server is shutting down or restarting (CLOSE reason=4).");
                     else
                         _logger.Warn($"[AUProxy] Server sent CLOSE frame (reason={frame.Reason}).");
                     Volatile.Write(ref _remoteClosed, 1);
@@ -875,7 +924,7 @@ public sealed class LocalUdpWssBridge : IDisposable
     private async Task IdleWatchdogLoopAsync(Func<long> getLastActivityTicks, CancellationToken ct)
     {
         var checkInterval = TimeSpan.FromMilliseconds(Math.Min(1000, Math.Max(200, _idleWatchdogTimeout.TotalMilliseconds / 4)));
-        var writeStallMs = Math.Min(10000L, Math.Max(3000L, (long)_idleWatchdogTimeout.TotalMilliseconds));
+        var writeStallMs = Math.Min(3000L, Math.Max(1500L, (long)_idleWatchdogTimeout.TotalMilliseconds));
         while (!ct.IsCancellationRequested)
         {
             await Task.Delay(checkInterval, ct).ConfigureAwait(false);
@@ -1106,13 +1155,74 @@ public sealed class LocalUdpWssBridge : IDisposable
             CollectExceptionDetails(ex.InnerException, parts, visited);
     }
 
-    internal static bool IsPermanentHandshakeError(Exception ex)
+    private void SubscribeNetworkAddressChanged()
     {
-        var visited = new HashSet<Exception>();
-        return ContainsPermanentHandshakeError(ex, visited);
+        if (Interlocked.Exchange(ref _networkChangeSubscribed, 1) != 0)
+            return;
+        try
+        {
+            NetworkChange.NetworkAddressChanged += OnNetworkAddressChanged;
+        }
+        catch (Exception ex)
+        {
+            Volatile.Write(ref _networkChangeSubscribed, 0);
+            _logger.Warn($"[AUProxy] NetworkAddressChanged unavailable on this runtime (falling back to watchdog): {ex.Message}");
+        }
     }
 
-    private static bool ContainsPermanentHandshakeError(Exception ex, HashSet<Exception> visited)
+    private void UnsubscribeNetworkAddressChanged()
+    {
+        if (Interlocked.Exchange(ref _networkChangeSubscribed, 0) == 0)
+            return;
+        try
+        {
+            NetworkChange.NetworkAddressChanged -= OnNetworkAddressChanged;
+        }
+        catch
+        {
+            // Ignore platform/disposal cleanup errors.
+        }
+    }
+
+    private void OnNetworkAddressChanged(object? sender, EventArgs e)
+        => HandleNetworkAddressChanged(bypassDebounce: false);
+
+    internal void TriggerNetworkAddressChangedForTesting()
+        => HandleNetworkAddressChanged(bypassDebounce: true);
+
+    private void HandleNetworkAddressChanged(bool bypassDebounce)
+    {
+        if (Volatile.Read(ref _wsAttached) == 0 ||
+            Volatile.Read(ref _closingGracefully) != 0 ||
+            Volatile.Read(ref _remoteClosed) != 0)
+        {
+            return;
+        }
+
+        var now = Environment.TickCount64;
+        if (!bypassDebounce)
+        {
+            var prev = Interlocked.Read(ref _lastNetworkChangeTicks);
+            if (prev != 0 && now - prev < NetworkChangeDebounceMs)
+                return;
+        }
+        Interlocked.Exchange(ref _lastNetworkChangeTicks, now);
+
+        _logger.Info("[AUProxy] Network address change detected; reconnecting tunnel immediately...");
+        lock (_activeConnLock)
+        {
+            try { _activeConnCts?.Cancel(); }
+            catch (ObjectDisposedException) { }
+        }
+    }
+
+    internal static bool IsPermanentHandshakeError(Exception ex, bool isReconnect = false)
+    {
+        var visited = new HashSet<Exception>();
+        return ContainsPermanentHandshakeError(ex, isReconnect, visited);
+    }
+
+    private static bool ContainsPermanentHandshakeError(Exception ex, bool isReconnect, HashSet<Exception> visited)
     {
         if (!visited.Add(ex))
             return false;
@@ -1121,16 +1231,18 @@ public sealed class LocalUdpWssBridge : IDisposable
         {
             foreach (var inner in agg.Flatten().InnerExceptions)
             {
-                if (ContainsPermanentHandshakeError(inner, visited))
+                if (ContainsPermanentHandshakeError(inner, isReconnect, visited))
                     return true;
             }
             return false;
         }
 
-        if (ex is HttpRequestException hre && hre.StatusCode is
-            HttpStatusCode.BadRequest or HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden or HttpStatusCode.Gone)
+        if (ex is HttpRequestException hre)
         {
-            return true;
+            if (hre.StatusCode is HttpStatusCode.BadRequest or HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden or HttpStatusCode.Gone)
+                return true;
+            if (isReconnect && hre.StatusCode == HttpStatusCode.ServiceUnavailable)
+                return true;
         }
 
         var msg = ex.Message ?? string.Empty;
@@ -1139,7 +1251,8 @@ public sealed class LocalUdpWssBridge : IDisposable
             if (ContainsStatusCodeToken(msg, "400") ||
                 ContainsStatusCodeToken(msg, "401") ||
                 ContainsStatusCodeToken(msg, "403") ||
-                ContainsStatusCodeToken(msg, "410"))
+                ContainsStatusCodeToken(msg, "410") ||
+                (isReconnect && ContainsStatusCodeToken(msg, "503")))
             {
                 return true;
             }
@@ -1152,12 +1265,14 @@ public sealed class LocalUdpWssBridge : IDisposable
             ContainsQuotedStatusCode(msg, "400") ||
             (ContainsStatusCodeToken(msg, "400") && msg.Contains("Bad Request", StringComparison.OrdinalIgnoreCase)) ||
             ContainsQuotedStatusCode(msg, "410") ||
-            (ContainsStatusCodeToken(msg, "410") && msg.Contains("Gone", StringComparison.OrdinalIgnoreCase)))
+            (ContainsStatusCodeToken(msg, "410") && msg.Contains("Gone", StringComparison.OrdinalIgnoreCase)) ||
+            (isReconnect && (ContainsQuotedStatusCode(msg, "503") ||
+                (ContainsStatusCodeToken(msg, "503") && msg.Contains("Service Unavailable", StringComparison.OrdinalIgnoreCase)))))
         {
             return true;
         }
 
-        return ex.InnerException != null && ContainsPermanentHandshakeError(ex.InnerException, visited);
+        return ex.InnerException != null && ContainsPermanentHandshakeError(ex.InnerException, isReconnect, visited);
     }
 
     private static bool ContainsQuotedStatusCode(string msg, string code)

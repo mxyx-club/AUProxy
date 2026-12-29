@@ -3,6 +3,7 @@ package session
 import (
 	"bytes"
 	"testing"
+	"time"
 )
 
 func TestReplayBufferPushAckReplayAndBounds(t *testing.T) {
@@ -210,5 +211,60 @@ func TestReplayBufferAckCheckedAndReplayAfterCheckedInto(t *testing.T) {
 	items, gap, maxEvicted = buf.ReplayAfterCheckedInto(2, items)
 	if gap || maxEvicted != 2 || len(items) != 2 || items[0].Seq != 3 || items[1].Seq != 4 {
 		t.Fatalf("unexpected ReplayAfterCheckedInto(2): gap=%v maxEvicted=%d items=%+v", gap, maxEvicted, items)
+	}
+}
+
+func TestReplayBufferPushWithStatsAndIsCongested(t *testing.T) {
+	buf := NewReplayBuffer(3, 1024)
+	seq, evicted, maxEv := buf.PushWithStats([]byte{0x01, 1})
+	if seq != 1 || evicted != 0 || maxEv != 0 {
+		t.Fatalf("unexpected PushWithStats #1: seq=%d evicted=%d maxEv=%d", seq, evicted, maxEv)
+	}
+	buf.PushWithStats([]byte{0x01, 2})
+	buf.PushWithStats([]byte{0x01, 3})
+	seq, evicted, maxEv = buf.PushWithStats([]byte{0x01, 4})
+	if seq != 4 || evicted != 1 || maxEv != 1 {
+		t.Fatalf("unexpected PushWithStats #4: seq=%d evicted=%d maxEv=%d", seq, evicted, maxEv)
+	}
+
+	// Not congested when age threshold hasn't elapsed.
+	if buf.IsCongested(2, 1024, time.Hour) {
+		t.Fatal("expected IsCongested=false when age < minAge")
+	}
+	// Backdate oldest item to test age + count/bytes threshold deterministically.
+	buf.mu.Lock()
+	buf.ring[buf.head].pushedAt = time.Now().Add(-500 * time.Millisecond)
+	buf.mu.Unlock()
+
+	if buf.IsCongested(10, 1024, 250*time.Millisecond) {
+		t.Fatal("expected IsCongested=false when neither count nor bytes meets threshold")
+	}
+	if !buf.IsCongested(3, 1024, 250*time.Millisecond) {
+		t.Fatal("expected IsCongested=true when frame count and age meet threshold")
+	}
+	if !buf.IsCongested(100, 4, 250*time.Millisecond) {
+		t.Fatal("expected IsCongested=true when byte count and age meet threshold")
+	}
+}
+
+func TestUnreliableQueueTryDequeueFreshDropsExpired(t *testing.T) {
+	q := NewUnreliableQueue(4)
+	q.Enqueue([]byte{0x00, 1})
+	q.Enqueue([]byte{0x00, 2})
+	q.Enqueue([]byte{0x00, 3})
+
+	// Backdate the first two packets beyond the 200ms TTL.
+	q.mu.Lock()
+	q.ring[0].enqueuedAt = time.Now().Add(-500 * time.Millisecond)
+	q.ring[1].enqueuedAt = time.Now().Add(-300 * time.Millisecond)
+	q.mu.Unlock()
+
+	got, expired, ok := q.TryDequeueFresh(200 * time.Millisecond)
+	if !ok || expired != 2 || len(got) != 2 || got[1] != 3 {
+		t.Fatalf("expected fresh item [0 3] with expired=2, got ok=%v expired=%d data=%v", ok, expired, got)
+	}
+	ReleaseUnreliableBuffer(got)
+	if q.Dropped() != 2 || q.Len() != 0 {
+		t.Fatalf("expected dropped=2 len=0, got dropped=%d len=%d", q.Dropped(), q.Len())
 	}
 }

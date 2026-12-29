@@ -94,15 +94,17 @@ go build -o auproxy-relay ./cmd/auproxy-relay
   },
   "trust_proxy_headers": true,
   "max_sessions": 200,
-  "max_sessions_per_ip": 8,
+  "max_sessions_per_ip": 32,
   "resume_grace_seconds": 45,
-  "idle_keepalive_seconds": 5,
-  "read_timeout_seconds": 20,
+  "idle_keepalive_seconds": 2,
+  "read_timeout_seconds": 10,
   "write_timeout_seconds": 10,
-  "replay_max_frames": 512,
+  "replay_max_frames": 1024,
   "replay_max_bytes": 524288,
   "unreliable_queue_size": 16,
-  "drop_unreliable_on_congestion": true
+  "unreliable_ttl_ms": 200,
+  "drop_unreliable_on_congestion": true,
+  "shutdown_drain_seconds": 0
 }
 ```
 
@@ -125,15 +127,15 @@ sudo systemctl enable --now auproxy-relay
 sudo cp deploy/sysctl/99-auproxy-bbr.conf /etc/sysctl.d/
 sudo sysctl --system
 
-# 合并 deploy/nginx/auproxy.conf 时，注意在 http {} 保留 limit_conn_zone，并把 location /ws-tunnel 加入 443 server 块
+# 合并 deploy/nginx/auproxy.conf 时，注意在 http {} 保留 limit_conn_zone 与 limit_req_zone，并把 location /ws-tunnel 加入 443 server 块
 sudo nginx -t && sudo nginx -s reload
 ```
 
 > **重要提醒（Impostor 私服管理员必读）**
-> 1. **切勿在 Impostor 中按 IP 封禁 `127.0.0.1`**：所有中转玩家在 Impostor 眼里来源 IP 都是 `127.0.0.1`。真实玩家 IP 日志、并发限制与封禁应放在 Nginx 层（`limit_conn` / `X-Real-IP`）和中转层。
+> 1. **切勿在 Impostor 中按 IP 封禁 `127.0.0.1`**：所有中转玩家在 Impostor 眼里来源 IP 都是 `127.0.0.1`。真实玩家 IP 日志、并发限制与封禁应放在 Nginx 层（`limit_conn` / `limit_req` / `X-Forwarded-For`）和中转层。
 > 2. **把 `127.0.0.1` 加入反压测 / iptables 限速白名单**，避免多人同时走中转时被误拦截。
-> 3. **切勿让 `/ws-tunnel` 走 HTTP/3（QUIC/UDP）**：保持 HTTP/1.1 Upgrade over TCP 443。
-> 4. **`relay_token` 不是强安全边界**：客户端 DLL 可被反编译，主要防无差别扫描；请同时保留 Nginx `limit_conn` 和服务端 `nodes` 白名单。
+> 3. **切勿让 `/ws-tunnel` 走 HTTP/3（QUIC/UDP）**：保持 HTTP/1.1 Upgrade over TCP 443；中转域名建议**仅配 IPv4 A 记录**避免校园网 IPv6 故障卡死首连。
+> 4. **`relay_token` 不是强安全边界**：客户端 DLL 可被反编译，主要防无差别扫描；请同时保留 Nginx `limit_conn` / `limit_req` 和服务端 `nodes` 白名单。
 
 ---
 

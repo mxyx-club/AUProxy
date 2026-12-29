@@ -25,6 +25,7 @@ public sealed class ReplayBuffer
     private readonly int _maxFrames;
     private readonly int _maxBytes;
     private readonly ReplayItem[] _ring;
+    private readonly long[] _pushedAtTicks;
     private int _head;
     private int _count;
     private uint _nextSeq = 1;
@@ -32,11 +33,14 @@ public sealed class ReplayBuffer
     private long _evictedCount;
     private uint _maxEvictedSeq;
 
-    public ReplayBuffer(int maxFrames = 512, int maxBytes = 512 * 1024)
+    internal Func<long> TickCount64Provider { get; set; } = static () => Environment.TickCount64;
+
+    public ReplayBuffer(int maxFrames = 1024, int maxBytes = 512 * 1024)
     {
-        _maxFrames = maxFrames > 0 ? maxFrames : 512;
+        _maxFrames = maxFrames > 0 ? maxFrames : 1024;
         _maxBytes = maxBytes > 0 ? maxBytes : 512 * 1024;
         _ring = new ReplayItem[_maxFrames];
+        _pushedAtTicks = new long[_maxFrames];
     }
 
     public int Count
@@ -67,6 +71,7 @@ public sealed class ReplayBuffer
     public uint Push(ReadOnlySpan<byte> payload)
     {
         var copy = payload.ToArray();
+        var now = TickCount64Provider();
         lock (_lock)
         {
             var seq = _nextSeq++;
@@ -80,6 +85,7 @@ public sealed class ReplayBuffer
 
             var tail = (_head + _count) % _ring.Length;
             _ring[tail] = new ReplayItem(seq, copy);
+            _pushedAtTicks[tail] = now;
             _count++;
             _curBytes += copy.Length;
 
@@ -89,6 +95,23 @@ public sealed class ReplayBuffer
             }
 
             return seq;
+        }
+    }
+
+    /// <summary>
+    /// Returns true when unacknowledged reliable frames indicate sustained congestion:
+    /// count or total bytes meets threshold AND the oldest unacknowledged frame has waited at least minAgeMs.
+    /// </summary>
+    public bool IsCongested(int minFrames, int minBytes, long minAgeMs)
+    {
+        var now = TickCount64Provider();
+        lock (_lock)
+        {
+            if (_count == 0)
+                return false;
+            if (_count < minFrames && _curBytes < minBytes)
+                return false;
+            return now - _pushedAtTicks[_head] >= minAgeMs;
         }
     }
 
@@ -125,6 +148,7 @@ public sealed class ReplayBuffer
         {
             _curBytes -= _ring[_head].Payload.Length;
             _ring[_head] = default;
+            _pushedAtTicks[_head] = 0;
             _head = (_head + 1) % _ring.Length;
             _count--;
             cut++;
@@ -225,6 +249,7 @@ public sealed class ReplayBuffer
             for (var i = 0; i < _count; i++)
             {
                 _ring[idx] = default;
+                _pushedAtTicks[idx] = 0;
                 idx++;
                 if (idx == _ring.Length)
                     idx = 0;
@@ -244,6 +269,7 @@ public sealed class ReplayBuffer
             _maxEvictedSeq = evictedSeq;
         _curBytes -= _ring[_head].Payload.Length;
         _ring[_head] = default;
+        _pushedAtTicks[_head] = 0;
         _head = (_head + 1) % _ring.Length;
         _count--;
         _evictedCount++;
@@ -271,7 +297,7 @@ public sealed class ReplayBuffer
 /// </summary>
 public sealed class DroppableUnreliableQueue
 {
-    private readonly record struct QueueSlot(byte[] Buffer, int Length, bool Pooled);
+    private readonly record struct QueueSlot(byte[] Buffer, int Length, bool Pooled, long EnqueuedAtTicks);
 
     private readonly object _lock = new();
     private readonly int _maxSize;
@@ -279,6 +305,8 @@ public sealed class DroppableUnreliableQueue
     private int _head;
     private int _count;
     private long _droppedCount;
+
+    internal Func<long> TickCount64Provider { get; set; } = static () => Environment.TickCount64;
 
     public DroppableUnreliableQueue(int maxSize = 16)
     {
@@ -299,6 +327,7 @@ public sealed class DroppableUnreliableQueue
     public bool Enqueue(ReadOnlySpan<byte> payload)
     {
         var copy = payload.ToArray();
+        var now = TickCount64Provider();
         QueueSlot evictedSlot = default;
         var evicted = false;
 
@@ -315,7 +344,7 @@ public sealed class DroppableUnreliableQueue
             }
 
             var tail = (_head + _count) % _ring.Length;
-            _ring[tail] = new QueueSlot(copy, copy.Length, Pooled: false);
+            _ring[tail] = new QueueSlot(copy, copy.Length, Pooled: false, EnqueuedAtTicks: now);
             _count++;
         }
 
@@ -329,6 +358,7 @@ public sealed class DroppableUnreliableQueue
     {
         var buf = ArrayPool<byte>.Shared.Rent(payload.Length);
         payload.CopyTo(buf);
+        var now = TickCount64Provider();
 
         QueueSlot evictedSlot = default;
         var evicted = false;
@@ -346,7 +376,7 @@ public sealed class DroppableUnreliableQueue
             }
 
             var tail = (_head + _count) % _ring.Length;
-            _ring[tail] = new QueueSlot(buf, payload.Length, Pooled: true);
+            _ring[tail] = new QueueSlot(buf, payload.Length, Pooled: true, EnqueuedAtTicks: now);
             _count++;
         }
 
@@ -386,26 +416,64 @@ public sealed class DroppableUnreliableQueue
     }
 
     public bool TryDequeuePooled(out byte[]? buffer, out int length, out bool pooled)
+        => TryDequeuePooledFresh(0, out buffer, out length, out pooled, out _);
+
+    /// <summary>
+    /// Dequeues the oldest entry whose age does not exceed maxAgeMs (when maxAgeMs &gt; 0),
+    /// discarding and returning any expired pooled buffers ahead of it.
+    /// </summary>
+    public bool TryDequeuePooledFresh(long maxAgeMs, out byte[]? buffer, out int length, out bool pooled, out int expiredDropped)
     {
-        QueueSlot slot;
+        expiredDropped = 0;
+        List<byte[]>? expiredPooled = null;
+        QueueSlot freshSlot = default;
+        var found = false;
+        var now = maxAgeMs > 0 ? TickCount64Provider() : 0;
+
         lock (_lock)
         {
-            if (_count == 0)
+            while (_count > 0)
             {
-                buffer = null;
-                length = 0;
-                pooled = false;
-                return false;
+                var slot = _ring[_head];
+                _ring[_head] = default;
+                _head = (_head + 1) % _ring.Length;
+                _count--;
+
+                if (maxAgeMs > 0 && now - slot.EnqueuedAtTicks > maxAgeMs)
+                {
+                    _droppedCount++;
+                    expiredDropped++;
+                    if (slot.Pooled)
+                    {
+                        expiredPooled ??= new List<byte[]>(4);
+                        expiredPooled.Add(slot.Buffer);
+                    }
+                    continue;
+                }
+
+                freshSlot = slot;
+                found = true;
+                break;
             }
-            slot = _ring[_head];
-            _ring[_head] = default;
-            _head = (_head + 1) % _ring.Length;
-            _count--;
         }
 
-        buffer = slot.Buffer;
-        length = slot.Length;
-        pooled = slot.Pooled;
+        if (expiredPooled != null)
+        {
+            foreach (var buf in expiredPooled)
+                ArrayPool<byte>.Shared.Return(buf);
+        }
+
+        if (!found)
+        {
+            buffer = null;
+            length = 0;
+            pooled = false;
+            return false;
+        }
+
+        buffer = freshSlot.Buffer;
+        length = freshSlot.Length;
+        pooled = freshSlot.Pooled;
         return true;
     }
 

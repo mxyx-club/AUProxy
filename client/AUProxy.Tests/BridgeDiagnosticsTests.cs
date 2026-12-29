@@ -65,6 +65,14 @@ public sealed class BridgeDiagnosticsTests
             new HttpRequestException("too many", null, HttpStatusCode.TooManyRequests)));
         Assert.False(LocalUdpWssBridge.IsPermanentHandshakeError(
             new HttpRequestException("draining", null, HttpStatusCode.ServiceUnavailable)));
+        Assert.True(LocalUdpWssBridge.IsPermanentHandshakeError(
+            new HttpRequestException("draining", null, HttpStatusCode.ServiceUnavailable), isReconnect: true));
+        Assert.False(LocalUdpWssBridge.IsPermanentHandshakeError(
+            new WebSocketException(WebSocketError.NotAWebSocket, "The server returned status code '503' when status code '101' was expected."), isReconnect: false));
+        Assert.True(LocalUdpWssBridge.IsPermanentHandshakeError(
+            new WebSocketException(WebSocketError.NotAWebSocket, "The server returned status code '503' when status code '101' was expected."), isReconnect: true));
+        Assert.True(LocalUdpWssBridge.IsPermanentHandshakeError(
+            new WebSocketException(WebSocketError.NotAWebSocket, "服务器返回了状态代码“503”，而应返回状态代码“101”。"), isReconnect: true));
         Assert.False(LocalUdpWssBridge.IsPermanentHandshakeError(new TimeoutException("timed out")));
         Assert.False(LocalUdpWssBridge.IsPermanentHandshakeError(
             new WebSocketException(WebSocketError.ConnectionClosedPrematurely, "status 410 mentioned unexpectedly")));

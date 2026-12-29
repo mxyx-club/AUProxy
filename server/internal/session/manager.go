@@ -1,6 +1,7 @@
 package session
 
 import (
+	"context"
 	"errors"
 	"log"
 	"net"
@@ -9,9 +10,14 @@ import (
 	"time"
 
 	"github.com/auproxy/server/internal/config"
+	"github.com/auproxy/server/internal/protocol"
 )
 
-const nodeAddrCacheTTL = 60 * time.Second
+const (
+	nodeAddrCacheTTL      = 60 * time.Second
+	nodeAddrFailRetryTTL  = 10 * time.Second
+	shutdownCloseWaitTime = 500 * time.Millisecond
+)
 
 var (
 	ErrInvalidSecret   = errors.New("invalid session secret")
@@ -30,6 +36,7 @@ type cachedUDPAddr struct {
 // HealthSnapshot reports aggregate relay metrics for /healthz.
 type HealthSnapshot struct {
 	Status            string            `json:"status"`
+	Draining          bool              `json:"draining"`
 	ActiveSessions    int               `json:"active_sessions"`
 	TotalCreated      uint64            `json:"total_created"`
 	TotalResumed      uint64            `json:"total_resumed"`
@@ -44,11 +51,12 @@ type Manager struct {
 	cfg    *config.Config
 	logger *log.Logger
 
-	mu         sync.Mutex
-	sessions   map[string]*Session
-	sessionIPs map[string]string // authoritative credited IP per active session
-	ipCounts   map[string]int
-	draining   bool
+	mu          sync.Mutex
+	sessions    map[string]*Session
+	sessionIPs  map[string]string // authoritative credited IP per active session
+	ipCounts    map[string]int
+	draining    bool
+	drainNotify chan struct{}
 
 	addrCacheMu sync.Mutex
 	addrCache   map[string]cachedUDPAddr
@@ -62,12 +70,13 @@ type Manager struct {
 // NewManager creates a new session manager.
 func NewManager(cfg *config.Config, logger *log.Logger) *Manager {
 	return &Manager{
-		cfg:        cfg,
-		logger:     logger,
-		sessions:   make(map[string]*Session),
-		sessionIPs: make(map[string]string),
-		ipCounts:   make(map[string]int),
-		addrCache:  make(map[string]cachedUDPAddr),
+		cfg:         cfg,
+		logger:      logger,
+		sessions:    make(map[string]*Session),
+		sessionIPs:  make(map[string]string),
+		ipCounts:    make(map[string]int),
+		drainNotify: make(chan struct{}, 1),
+		addrCache:   make(map[string]cachedUDPAddr),
 	}
 }
 
@@ -95,10 +104,6 @@ func (m *Manager) Precheck(sid, secret, nodeName, clientIP string, resumeOnly bo
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if m.draining {
-		return ErrServerDraining
-	}
-
 	if existing, ok := m.sessions[sid]; ok {
 		if existing.IsClosed() {
 			m.removeSessionLocked(sid, existing)
@@ -112,10 +117,14 @@ func (m *Manager) Precheck(sid, secret, nodeName, clientIP string, resumeOnly bo
 			if m.sessionIPs[sid] != clientIP && m.ipCounts[clientIP] >= m.cfg.MaxSessionsPerIP {
 				return ErrTooManySessions
 			}
+			// Allow existing active sessions to resume even during graceful draining.
 			return nil
 		}
 	}
 
+	if m.draining {
+		return ErrServerDraining
+	}
 	if resumeOnly {
 		return ErrSessionNotFound
 	}
@@ -137,11 +146,6 @@ func (m *Manager) AcquireOrResume(sid, secret, nodeName, udpAddr, clientIP strin
 	}
 
 	m.mu.Lock()
-	if m.draining {
-		m.mu.Unlock()
-		return nil, false, ErrServerDraining
-	}
-
 	if existing, ok := m.sessions[sid]; ok {
 		if existing.IsClosed() {
 			m.removeSessionLocked(sid, existing)
@@ -155,6 +159,10 @@ func (m *Manager) AcquireOrResume(sid, secret, nodeName, udpAddr, clientIP strin
 		}
 	}
 
+	if m.draining {
+		m.mu.Unlock()
+		return nil, false, ErrServerDraining
+	}
 	if resumeOnly {
 		m.mu.Unlock()
 		return nil, false, ErrSessionNotFound
@@ -176,13 +184,6 @@ func (m *Manager) AcquireOrResume(sid, secret, nodeName, udpAddr, clientIP strin
 	}
 
 	m.mu.Lock()
-	if m.draining {
-		m.mu.Unlock()
-		created.onClosed = nil
-		created.Close("server draining")
-		return nil, false, ErrServerDraining
-	}
-
 	// Re-check race in case the same sid or quota filled during DialUDP.
 	if existing, ok := m.sessions[sid]; ok {
 		if existing.IsClosed() {
@@ -197,6 +198,13 @@ func (m *Manager) AcquireOrResume(sid, secret, nodeName, udpAddr, clientIP strin
 			}
 			return resumed, true, nil
 		}
+	}
+
+	if m.draining {
+		m.mu.Unlock()
+		created.onClosed = nil
+		created.Close("server draining")
+		return nil, false, ErrServerDraining
 	}
 
 	if len(m.sessions) >= m.cfg.MaxSessions || m.ipCounts[clientIP] >= m.cfg.MaxSessionsPerIP {
@@ -232,13 +240,11 @@ func (m *Manager) validateResumeLocked(sid string, existing *Session, secret, no
 
 // CommitResume atomically migrates IP quota and increments total_resumed after
 // Session.AttachWS confirms the incoming resume request is valid and non-stale.
+// Existing active sessions may still commit resume during graceful draining.
 func (m *Manager) CommitResume(s *Session, clientIP string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if m.draining {
-		return ErrServerDraining
-	}
 	cur, ok := m.sessions[s.ID]
 	if !ok || cur != s || s.IsClosed() {
 		return ErrSessionClosed
@@ -282,6 +288,16 @@ func (m *Manager) removeSessionLocked(sid string, s *Session) {
 		}
 		m.closedDroppedCounter.Add(s.DroppedUnreliable())
 		m.closedEvictedCounter.Add(s.ReplayEvicted())
+		if len(m.sessions) == 0 {
+			m.notifyDrainLocked()
+		}
+	}
+}
+
+func (m *Manager) notifyDrainLocked() {
+	select {
+	case m.drainNotify <- struct{}{}:
+	default:
 	}
 }
 
@@ -297,7 +313,8 @@ func (m *Manager) decrementIPCountLocked(ip string) {
 func (m *Manager) resolveUDPAddr(udpAddr string) (*net.UDPAddr, error) {
 	now := time.Now()
 	m.addrCacheMu.Lock()
-	if cached, ok := m.addrCache[udpAddr]; ok && now.Before(cached.expiresAt) {
+	cached, hasCached := m.addrCache[udpAddr]
+	if hasCached && now.Before(cached.expiresAt) {
 		m.addrCacheMu.Unlock()
 		return cached.addr, nil
 	}
@@ -305,6 +322,18 @@ func (m *Manager) resolveUDPAddr(udpAddr string) (*net.UDPAddr, error) {
 
 	resolved, err := config.ResolveUDPAddrWithTimeout(udpAddr, 3*time.Second)
 	if err != nil {
+		// Fall back to last-known-good resolved address if DNS fails after TTL expiry.
+		if hasCached && cached.addr != nil {
+			m.addrCacheMu.Lock()
+			if cur, ok := m.addrCache[udpAddr]; !ok || !now.Before(cur.expiresAt) {
+				m.addrCache[udpAddr] = cachedUDPAddr{
+					addr:      cached.addr,
+					expiresAt: now.Add(nodeAddrFailRetryTTL),
+				}
+			}
+			m.addrCacheMu.Unlock()
+			return cached.addr, nil
+		}
 		return nil, err
 	}
 
@@ -315,6 +344,35 @@ func (m *Manager) resolveUDPAddr(udpAddr string) (*net.UDPAddr, error) {
 	}
 	m.addrCacheMu.Unlock()
 	return resolved, nil
+}
+
+// StartDraining marks the manager as draining (rejecting new sessions with 503
+// while allowing existing active sessions to finish and resume across glitches).
+func (m *Manager) StartDraining() {
+	m.mu.Lock()
+	m.draining = true
+	if len(m.sessions) == 0 {
+		m.notifyDrainLocked()
+	}
+	m.mu.Unlock()
+}
+
+// WaitDrained blocks until all active sessions have closed or ctx expires.
+// Returns true if active_sessions reached 0 before ctx ended.
+func (m *Manager) WaitDrained(ctx context.Context) bool {
+	for {
+		m.mu.Lock()
+		empty := len(m.sessions) == 0
+		m.mu.Unlock()
+		if empty {
+			return true
+		}
+		select {
+		case <-m.drainNotify:
+		case <-ctx.Done():
+			return false
+		}
+	}
 }
 
 // IPCount returns the currently credited active session count for ip.
@@ -328,6 +386,7 @@ func (m *Manager) IPCount(ip string) int {
 func (m *Manager) Health() HealthSnapshot {
 	m.mu.Lock()
 	active := len(m.sessions)
+	draining := m.draining
 	dropped := m.closedDroppedCounter.Load()
 	evicted := m.closedEvictedCounter.Load()
 	for _, s := range m.sessions {
@@ -341,8 +400,14 @@ func (m *Manager) Health() HealthSnapshot {
 		nodesCopy[k] = v
 	}
 
+	status := "ok"
+	if draining {
+		status = "draining"
+	}
+
 	return HealthSnapshot{
-		Status:            "ok",
+		Status:            status,
+		Draining:          draining,
 		ActiveSessions:    active,
 		TotalCreated:      m.totalCreated.Load(),
 		TotalResumed:      m.totalResumed.Load(),
@@ -352,7 +417,8 @@ func (m *Manager) Health() HealthSnapshot {
 	}
 }
 
-// CloseAll marks the manager as draining (rejecting new sessions) and closes all active sessions.
+// CloseAll marks the manager as draining (rejecting new sessions), notifies all
+// active sessions with CLOSE(reason=4), and closes every session concurrently.
 func (m *Manager) CloseAll() {
 	m.mu.Lock()
 	m.draining = true
@@ -362,7 +428,13 @@ func (m *Manager) CloseAll() {
 	}
 	m.mu.Unlock()
 
+	var wg sync.WaitGroup
 	for _, s := range list {
-		s.Close("server shutdown")
+		wg.Add(1)
+		go func(sess *Session) {
+			defer wg.Done()
+			sess.CloseWithFrame(protocol.CloseReasonServerShutdown, "server shutdown", shutdownCloseWaitTime)
+		}(s)
 	}
+	wg.Wait()
 }

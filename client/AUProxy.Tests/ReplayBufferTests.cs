@@ -163,4 +163,61 @@ public sealed class ReplayBufferTests
         Assert.Equal(0u, buf.MaxEvictedSeq);
         Assert.False(buf.HasEvictedAfter(0));
     }
+
+    [Fact]
+    public void ReplayBuffer_IsCongested_ChecksCountBytesAndAge()
+    {
+        long now = 1000;
+        var buf = new ReplayBuffer(maxFrames: 32, maxBytes: 64 * 1024)
+        {
+            TickCount64Provider = () => now,
+        };
+
+        buf.Push(new byte[10]);
+        buf.Push(new byte[10]);
+        buf.Push(new byte[10]);
+
+        // Below age threshold -> not congested.
+        now += 100;
+        Assert.False(buf.IsCongested(minFrames: 3, minBytes: 1024, minAgeMs: 250));
+
+        // Age meets threshold, count meets threshold -> congested.
+        now += 200;
+        Assert.True(buf.IsCongested(minFrames: 3, minBytes: 1024, minAgeMs: 250));
+        // Neither count nor bytes meets threshold -> not congested.
+        Assert.False(buf.IsCongested(minFrames: 16, minBytes: 1024, minAgeMs: 250));
+        // Bytes meets threshold -> congested.
+        Assert.True(buf.IsCongested(minFrames: 16, minBytes: 25, minAgeMs: 250));
+
+        // Acking clears congestion.
+        buf.Acknowledge(3);
+        Assert.False(buf.IsCongested(minFrames: 1, minBytes: 1, minAgeMs: 0));
+    }
+
+    [Fact]
+    public void DroppableUnreliableQueue_TryDequeuePooledFresh_DropsExpiredAndReturnsFresh()
+    {
+        long now = 1000;
+        var q = new DroppableUnreliableQueue(maxSize: 4)
+        {
+            TickCount64Provider = () => now,
+        };
+
+        q.EnqueuePooled(new byte[] { 0x00, 1 });
+        now += 100;
+        q.EnqueuePooled(new byte[] { 0x00, 2 });
+        now += 250; // item 1 age=350ms (>200), item 2 age=250ms (>200)
+        q.EnqueuePooled(new byte[] { 0x00, 3 });
+        now += 50; // item 3 age=50ms (<=200)
+
+        Assert.True(q.TryDequeuePooledFresh(200, out var buf, out var len, out var pooled, out var expired));
+        Assert.Equal(2, expired);
+        Assert.True(pooled);
+        Assert.Equal(2, len);
+        Assert.Equal((byte)3, buf![1]);
+        ArrayPool<byte>.Shared.Return(buf);
+
+        Assert.Equal(2, q.DroppedCount);
+        Assert.Equal(0, q.Count);
+    }
 }

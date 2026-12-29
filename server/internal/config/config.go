@@ -17,7 +17,7 @@ import (
 
 const (
 	nodeResolveTimeout        = 3 * time.Second
-	ClientIdleWatchdogSeconds = 15
+	ClientIdleWatchdogSeconds = 6
 )
 
 // Config defines runtime settings for the AUProxy WSS->UDP relay server.
@@ -39,7 +39,9 @@ type Config struct {
 	ReplayMaxFrames            int               `json:"replay_max_frames"`
 	ReplayMaxBytes             int               `json:"replay_max_bytes"`
 	UnreliableQueueSize        int               `json:"unreliable_queue_size"`
+	UnreliableTTLMs            int               `json:"unreliable_ttl_ms"`
 	DropUnreliableOnCongestion bool              `json:"drop_unreliable_on_congestion"`
+	ShutdownDrainSeconds       int               `json:"shutdown_drain_seconds"`
 	LogPackets                 bool              `json:"log_packets"`
 
 	trustedNets []*net.IPNet
@@ -56,15 +58,17 @@ func Default() *Config {
 		Nodes:                      map[string]string{"default": "127.0.0.1:22023"},
 		TrustProxyHeaders:          true,
 		MaxSessions:                200,
-		MaxSessionsPerIP:           8,
+		MaxSessionsPerIP:           32,
 		ResumeGraceSeconds:         45,
-		IdleKeepaliveSeconds:       5,
-		ReadTimeoutSeconds:         20,
+		IdleKeepaliveSeconds:       2,
+		ReadTimeoutSeconds:         10,
 		WriteTimeoutSeconds:        10,
-		ReplayMaxFrames:            512,
+		ReplayMaxFrames:            1024,
 		ReplayMaxBytes:             524288,
 		UnreliableQueueSize:        16,
+		UnreliableTTLMs:            200,
 		DropUnreliableOnCongestion: true,
+		ShutdownDrainSeconds:       0,
 		LogPackets:                 false,
 	}
 }
@@ -152,6 +156,13 @@ func applyEnv(cfg *Config) error {
 		}
 		cfg.TrustProxyHeaders = b
 	}
+	if v := strings.TrimSpace(os.Getenv("AUPROXY_SHUTDOWN_DRAIN_SECONDS")); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 0 {
+			return fmt.Errorf("invalid AUPROXY_SHUTDOWN_DRAIN_SECONDS value %q", v)
+		}
+		cfg.ShutdownDrainSeconds = n
+	}
 	return nil
 }
 
@@ -226,6 +237,12 @@ func (c *Config) Validate() error {
 	}
 	if c.UnreliableQueueSize <= 0 {
 		return fmt.Errorf("unreliable_queue_size must be > 0")
+	}
+	if c.UnreliableTTLMs < 0 {
+		return fmt.Errorf("unreliable_ttl_ms must be >= 0")
+	}
+	if c.ShutdownDrainSeconds < 0 {
+		return fmt.Errorf("shutdown_drain_seconds must be >= 0")
 	}
 	return nil
 }
@@ -309,10 +326,18 @@ func ResolveUDPAddrWithTimeout(addr string, timeout time.Duration) (*net.UDPAddr
 	if len(ips) == 0 {
 		return nil, fmt.Errorf("no IP addresses found for %q", host)
 	}
+	// Prefer IPv4 because Impostor commonly binds IPv4 only (avoiding localhost -> ::1).
+	chosen := ips[0]
+	for _, ip := range ips {
+		if ip.IP != nil && ip.IP.To4() != nil {
+			chosen = ip
+			break
+		}
+	}
 	return &net.UDPAddr{
-		IP:   ips[0].IP,
+		IP:   chosen.IP,
 		Port: port,
-		Zone: ips[0].Zone,
+		Zone: chosen.Zone,
 	}, nil
 }
 
